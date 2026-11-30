@@ -1,5 +1,13 @@
 import { z } from 'zod'
 
+/** docker-compose passes `${VAR:-}` as an empty string: read it as unset. */
+function unsetIfEmpty<T extends z.ZodTypeAny>(schema: T) {
+  return z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    schema.optional(),
+  )
+}
+
 const ConfigSchema = z.object({
   DBLUMI_ENCRYPTION_KEY: z
     .string()
@@ -19,17 +27,22 @@ const ConfigSchema = z.object({
     .string()
     .transform((v) => v === 'true')
     .default('false'),
-  ANTHROPIC_API_KEY: z.string().optional(),
-  ANTHROPIC_MODEL: z.string().optional(),
-  MISTRAL_API_KEY: z.string().optional(),
-  MISTRAL_MODEL: z.string().optional(),
-  OPENAI_API_KEY: z.string().optional(),
-  OPENAI_MODEL: z.string().optional(),
-  AZURE_OPENAI_API_KEY: z.string().optional(),
-  AZURE_OPENAI_ENDPOINT: z.string().optional(),
-  AZURE_OPENAI_DEPLOYMENT: z.string().optional(),
-  OLLAMA_BASE_URL: z.string().url().optional(),
-  OLLAMA_MODEL: z.string().optional(),
+  // ── AI copilot — see lib/ai-provider.ts for how these resolve ──
+  AI_PROVIDER: unsetIfEmpty(
+    z.preprocess(
+      (v) => (typeof v === 'string' ? v.trim().toLowerCase() : v),
+      z.enum(['anthropic', 'openai', 'mistral', 'openai-compatible', 'none']),
+    ),
+  ),
+  AI_API_KEY: unsetIfEmpty(z.string()),
+  AI_MODEL: unsetIfEmpty(z.string()),
+  AI_BASE_URL: unsetIfEmpty(z.string().trim().url()),
+  AI_HOURLY_QUOTA: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    z.coerce.number().int().positive().optional(),
+  ),
+  ANTHROPIC_API_KEY: unsetIfEmpty(z.string()),
+  OPENAI_API_KEY: unsetIfEmpty(z.string()),
   // Set to false to accept self-signed / untrusted TLS certificates from the AI provider
   // (corporate proxies, internal gateways). Only affects AI provider calls.
   AI_PROVIDER_SSL_VERIFY: z

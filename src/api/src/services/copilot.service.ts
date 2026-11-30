@@ -1,12 +1,11 @@
 import Anthropic from '@anthropic-ai/sdk'
-import OpenAI, { AzureOpenAI } from 'openai'
-import { config } from '../config.js'
-import { logger } from '../logger.js'
+import OpenAI from 'openai'
 import { db } from '../db/index.js'
 import { users } from '../db/schema.js'
 import { eq } from 'drizzle-orm'
 import { decrypt } from '../lib/crypto.js'
 import { aiFetch } from '../lib/ai-fetch.js'
+import { aiSettings, aiDisabledReason, type AiSettings } from '../lib/ai-provider.js'
 import { parseTrinoTarget } from '../lib/trino.js'
 import copilotI18n, { type CopilotLocale } from '../i18n/copilot.i18n.js'
 
@@ -26,28 +25,18 @@ export class CopilotError extends Error {
   }
 }
 
-/** Détecte le provider actif depuis les variables d'environnement. */
-export function getActiveProvider(): 'ollama' | 'anthropic' | 'mistral' | 'openai' | 'azure-openai' {
-  const hasOllama = !!config.OLLAMA_BASE_URL
-  const hasAnthropic = !!config.ANTHROPIC_API_KEY
-  const hasMistral = !!config.MISTRAL_API_KEY
-  const hasAzure = !!(config.AZURE_OPENAI_API_KEY && config.AZURE_OPENAI_ENDPOINT)
-  const hasOpenai = !!config.OPENAI_API_KEY
-
-  const count = [hasOllama, hasAnthropic, hasMistral, hasAzure, hasOpenai].filter(Boolean).length
-  if (count > 1) {
-    logger.warn('Multiple AI providers configured. Priority: ollama > anthropic > mistral > azure-openai > openai.')
+/** The resolved AI configuration; throws when the copilot is not configured. */
+function requireAi(): AiSettings {
+  const settings = aiSettings()
+  const reason = aiDisabledReason(settings)
+  if (reason) {
+    throw new CopilotError(`Le copilot IA n'est pas configuré : ${reason}.`, 'NO_API_KEY')
   }
-
-  if (hasOllama) return 'ollama'
-  if (hasAnthropic) return 'anthropic'
-  if (hasMistral) return 'mistral'
-  if (hasAzure) return 'azure-openai'
-  return 'openai'
+  return settings
 }
 
-/** Résout la clé Anthropic : BYOK utilisateur → var d'env instance */
-async function resolveAnthropicKey(userId: string): Promise<string> {
+/** Anthropic key: the user's own (BYOK) first, then the instance's. */
+async function resolveAnthropicKey(userId: string, instanceKey: string): Promise<string> {
   const user = await db
     .select({ anthropicApiKey: users.anthropicApiKey })
     .from(users)
@@ -59,13 +48,16 @@ async function resolveAnthropicKey(userId: string): Promise<string> {
       return decrypt(user.anthropicApiKey as Buffer)
     } catch { /* fall through */ }
   }
+  return instanceKey
+}
 
-  if (config.ANTHROPIC_API_KEY) return config.ANTHROPIC_API_KEY
+function anthropicClient(apiKey: string, settings: AiSettings): Anthropic {
+  return new Anthropic({ apiKey, baseURL: settings.baseURL ?? null, fetch: aiFetch() })
+}
 
-  throw new CopilotError(
-    'Aucune clé API Anthropic configurée. Ajoutez ANTHROPIC_API_KEY dans les variables d\'environnement ou configurez votre clé personnelle.',
-    'NO_API_KEY',
-  )
+/** openai, mistral and openai-compatible all speak OpenAI's chat completions API. */
+function openAIClient(settings: AiSettings): OpenAI {
+  return new OpenAI({ apiKey: settings.apiKey!, baseURL: settings.baseURL ?? null, fetch: aiFetch() })
 }
 
 export type FunctionInfo = { name: string; kind: string; return_type: string; arguments: string }
@@ -466,14 +458,14 @@ export type CopilotMessage = { role: 'user' | 'assistant'; content: string }
 type StreamChunk = { type: 'text'; text: string } | { type: 'done' } | { type: 'error'; message: string }
 
 async function* streamAnthropic(
-  apiKey: string,
+  client: Anthropic,
+  model: string,
   systemPrompt: string,
   messages: CopilotMessage[],
 ): AsyncGenerator<StreamChunk> {
-  const client = new Anthropic({ apiKey, fetch: aiFetch() })
   try {
     const stream = client.messages.stream({
-      model: config.ANTHROPIC_MODEL ?? 'claude-sonnet-4-20250514',
+      model,
       max_tokens: 4096,
       system: systemPrompt,
       messages: messages.map((m) => ({ role: m.role, content: m.content })),
@@ -495,7 +487,7 @@ async function* streamAnthropic(
 }
 
 async function* streamOpenAIClient(
-  client: OpenAI | AzureOpenAI,
+  client: OpenAI,
   model: string,
   systemPrompt: string,
   messages: CopilotMessage[],
@@ -536,55 +528,16 @@ export async function* streamCopilotResponse(
   lang?: string,
   context?: TabContext,
 ): AsyncGenerator<StreamChunk> {
-  const provider = getActiveProvider()
+  const settings = requireAi()
   const systemPrompt = buildSystemPrompt(schema, functions, driver, database, lang, context)
 
-  if (provider === 'ollama') {
-    const client = new OpenAI({
-      baseURL: `${config.OLLAMA_BASE_URL}/v1`,
-      apiKey: 'ollama',
-      fetch: aiFetch(),
-    })
-    const model = config.OLLAMA_MODEL ?? 'llama3.2'
-    yield* streamOpenAIClient(client, model, systemPrompt, messages)
+  if (settings.provider === 'anthropic') {
+    const apiKey = await resolveAnthropicKey(userId, settings.apiKey!)
+    yield* streamAnthropic(anthropicClient(apiKey, settings), settings.model, systemPrompt, messages)
     return
   }
 
-  if (provider === 'openai') {
-    const client = new OpenAI({ apiKey: config.OPENAI_API_KEY!, fetch: aiFetch() })
-    const model = config.OPENAI_MODEL ?? 'gpt-4o'
-    yield* streamOpenAIClient(client, model, systemPrompt, messages)
-    return
-  }
-
-  if (provider === 'azure-openai') {
-    const client = new AzureOpenAI({
-      apiKey: config.AZURE_OPENAI_API_KEY!,
-      fetch: aiFetch(),
-      endpoint: config.AZURE_OPENAI_ENDPOINT!,
-      deployment: config.AZURE_OPENAI_DEPLOYMENT ?? 'gpt-4o',
-      apiVersion: '2024-08-01-preview',
-    })
-    const model = config.AZURE_OPENAI_DEPLOYMENT ?? 'gpt-4o'
-    yield* streamOpenAIClient(client, model, systemPrompt, messages)
-    return
-  }
-
-  // Mistral exposes an OpenAI-compatible chat completions API: reuse the openai SDK.
-  if (provider === 'mistral') {
-    const client = new OpenAI({
-      baseURL: 'https://api.mistral.ai/v1',
-      apiKey: config.MISTRAL_API_KEY!,
-      fetch: aiFetch(),
-    })
-    const model = config.MISTRAL_MODEL ?? 'mistral-large-latest'
-    yield* streamOpenAIClient(client, model, systemPrompt, messages)
-    return
-  }
-
-  // anthropic (default) — avec BYOK utilisateur
-  const apiKey = await resolveAnthropicKey(userId)
-  yield* streamAnthropic(apiKey, systemPrompt, messages)
+  yield* streamOpenAIClient(openAIClient(settings), settings.model, systemPrompt, messages)
 }
 
 // ── Column mapping (non-streaming) ────────────
@@ -599,7 +552,7 @@ export async function mapColumnsWithAI(
   sourceColumns: string[],
   targetColumns: Array<{ name: string; dataType: string }>,
 ): Promise<ColumnMapping[]> {
-  const provider = getActiveProvider()
+  const settings = requireAi()
 
   const systemPrompt = `You are a data mapping assistant. Given source columns from an imported file and target columns from a database table, match each source column to the best target column based on name similarity and semantics.
 
@@ -619,67 +572,22 @@ Target columns: ${JSON.stringify(targetColumns.map((c) => ({ name: c.name, type:
 
   let responseText = ''
 
-  if (provider === 'ollama') {
-    const client = new OpenAI({
-      baseURL: `${config.OLLAMA_BASE_URL}/v1`,
-      apiKey: 'ollama',
-      fetch: aiFetch(),
-    })
-    const model = config.OLLAMA_MODEL ?? 'llama3.2'
-    const res = await client.chat.completions.create({
-      model,
-      max_tokens: 2048,
-      messages: [{ role: 'system', content: systemPrompt }, ...messages],
-    })
-    responseText = res.choices[0]?.message?.content ?? '[]'
-  } else if (provider === 'openai') {
-    const client = new OpenAI({ apiKey: config.OPENAI_API_KEY!, fetch: aiFetch() })
-    const model = config.OPENAI_MODEL ?? 'gpt-4o'
-    const res = await client.chat.completions.create({
-      model,
-      max_tokens: 2048,
-      messages: [{ role: 'system', content: systemPrompt }, ...messages],
-    })
-    responseText = res.choices[0]?.message?.content ?? '[]'
-  } else if (provider === 'azure-openai') {
-    const client = new AzureOpenAI({
-      apiKey: config.AZURE_OPENAI_API_KEY!,
-      fetch: aiFetch(),
-      endpoint: config.AZURE_OPENAI_ENDPOINT!,
-      deployment: config.AZURE_OPENAI_DEPLOYMENT ?? 'gpt-4o',
-      apiVersion: '2024-08-01-preview',
-    })
-    const model = config.AZURE_OPENAI_DEPLOYMENT ?? 'gpt-4o'
-    const res = await client.chat.completions.create({
-      model,
-      max_tokens: 2048,
-      messages: [{ role: 'system', content: systemPrompt }, ...messages],
-    })
-    responseText = res.choices[0]?.message?.content ?? '[]'
-  } else if (provider === 'mistral') {
-    // Mistral exposes an OpenAI-compatible chat completions API: reuse the openai SDK.
-    const client = new OpenAI({
-      baseURL: 'https://api.mistral.ai/v1',
-      apiKey: config.MISTRAL_API_KEY!,
-      fetch: aiFetch(),
-    })
-    const model = config.MISTRAL_MODEL ?? 'mistral-large-latest'
-    const res = await client.chat.completions.create({
-      model,
-      max_tokens: 2048,
-      messages: [{ role: 'system', content: systemPrompt }, ...messages],
-    })
-    responseText = res.choices[0]?.message?.content ?? '[]'
-  } else {
-    const apiKey = await resolveAnthropicKey(userId)
-    const client = new Anthropic({ apiKey, fetch: aiFetch() })
-    const res = await client.messages.create({
-      model: config.ANTHROPIC_MODEL ?? 'claude-sonnet-4-20250514',
+  if (settings.provider === 'anthropic') {
+    const apiKey = await resolveAnthropicKey(userId, settings.apiKey!)
+    const res = await anthropicClient(apiKey, settings).messages.create({
+      model: settings.model,
       max_tokens: 2048,
       system: systemPrompt,
       messages,
     })
     responseText = res.content[0]?.type === 'text' ? res.content[0].text : '[]'
+  } else {
+    const res = await openAIClient(settings).chat.completions.create({
+      model: settings.model,
+      max_tokens: 2048,
+      messages: [{ role: 'system', content: systemPrompt }, ...messages],
+    })
+    responseText = res.choices[0]?.message?.content ?? '[]'
   }
 
   // Parse — strip markdown fences if present

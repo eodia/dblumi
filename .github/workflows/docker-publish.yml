@@ -41,3 +41,12 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # The token needs the "Read, Write, Delete" scope to update the description.
+      - uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: eodia/dblumi
+          short-description: "Self-hosted SQL client for teams, with an AI copilot. PostgreSQL, MySQL, SQL Server, Oracle & more"
+          readme-filepath: ./DOCKERHUB.md

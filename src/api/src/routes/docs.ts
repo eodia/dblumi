@@ -676,7 +676,7 @@ const spec = {
         tags: ['Settings'],
         summary: 'Active AI provider and model',
         responses: {
-          '200': { description: 'Copilot info', content: { 'application/json': { schema: { type: 'object', properties: { provider: { type: 'string' }, model: { type: 'string' } } } } } },
+          '200': { description: 'Copilot info', content: { 'application/json': { schema: { type: 'object', properties: { provider: { type: 'string', enum: ['anthropic', 'openai', 'mistral', 'openai-compatible', 'none'] }, model: { type: 'string' }, enabled: { type: 'boolean' }, hourlyQuota: { type: 'integer', nullable: true, description: 'Copilot messages per person per hour; null = unlimited' } } } } } },
           '401': { description: 'Unauthenticated', content: { 'application/json': { schema: { $ref: '#/components/schemas/Problem' } } } },
         },
       },

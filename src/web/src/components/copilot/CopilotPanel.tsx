@@ -271,8 +271,8 @@ export function CopilotPanel({ onClose }: { onClose: () => void }) {
         <span className="text-[10px] text-text-muted">
           {copilotInfo?.provider === 'openai'
             ? t('copilot.subtitleOpenai')
-            : copilotInfo?.provider === 'azure-openai'
-            ? t('copilot.subtitleAzure')
+            : copilotInfo?.provider === 'openai-compatible'
+            ? t('copilot.subtitleCompatible')
             : copilotInfo?.provider === 'mistral'
             ? t('copilot.subtitleMistral')
             : t('copilot.subtitle')}

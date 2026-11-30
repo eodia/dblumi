@@ -4,6 +4,7 @@ import { zValidator } from '@hono/zod-validator'
 import { z } from 'zod'
 import { authMiddleware } from '../middleware/auth.js'
 import { streamCopilotResponse, CopilotError } from '../services/copilot.service.js'
+import { takeAiQuota } from '../lib/ai-provider.js'
 import { getPoolOptions } from '../services/connection.service.js'
 import { connectionManager } from '../lib/connection-manager.js'
 import { logger } from '../logger.js'
@@ -38,6 +39,16 @@ copilotRouter.post(
   async (c) => {
     const { connectionId, messages, context } = c.req.valid('json')
     const userId = c.get('userId')
+
+    const quota = takeAiQuota(userId)
+    if (!quota.allowed) {
+      c.header('Retry-After', String(quota.retryAfterSec))
+      return c.json({
+        type: 'error',
+        code: 'AI_QUOTA_EXCEEDED',
+        message: `Quota du copilot atteint (${quota.limit} messages par heure). Réessayez dans ${Math.ceil(quota.retryAfterSec / 60)} min.`,
+      }, 429)
+    }
 
     // Resolve connection
     let poolOpts

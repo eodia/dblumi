@@ -27,18 +27,16 @@ title: Environment variables
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `ANTHROPIC_API_KEY` | No | — | Anthropic API key for Claude models |
-| `ANTHROPIC_MODEL` | No | `claude-sonnet-4-20250514` | Anthropic model name |
-| `MISTRAL_API_KEY` | No | — | Mistral API key (used through Mistral's OpenAI-compatible API) |
-| `MISTRAL_MODEL` | No | `mistral-large-latest` | Mistral model name |
-| `OPENAI_API_KEY` | No | — | OpenAI API key |
-| `OPENAI_MODEL` | No | `gpt-4o` | OpenAI model name |
-| `AZURE_OPENAI_API_KEY` | No | — | Azure OpenAI API key |
-| `AZURE_OPENAI_ENDPOINT` | No | — | Azure OpenAI endpoint URL |
-| `AZURE_OPENAI_DEPLOYMENT` | No | — | Azure OpenAI deployment name |
-| `OLLAMA_BASE_URL` | No | — | Ollama server URL (e.g. `http://localhost:11434`) |
-| `OLLAMA_MODEL` | No | — | Ollama model name (e.g. `codestral`, `llama3.1`) |
+| `AI_PROVIDER` | No | `anthropic` if `ANTHROPIC_API_KEY` is set, else `openai` if `OPENAI_API_KEY` is, else `none` | `anthropic`, `openai`, `mistral`, `openai-compatible` or `none` |
+| `AI_API_KEY` | No | `ANTHROPIC_API_KEY`, else `OPENAI_API_KEY` | The provider's key. Without a key, the copilot is off |
+| `AI_MODEL` | No | `claude-sonnet-5-5` (Anthropic), `mistral-large-latest` (Mistral), `gpt-4.1` (the others) | The model |
+| `AI_BASE_URL` | For `openai-compatible` | The provider's address | What comes before `/chat/completions` (Azure OpenAI, a gateway, Ollama…); for `anthropic`, before `/v1/messages` |
+| `AI_HOURLY_QUOTA` | No | — (unlimited) | Copilot messages per person per hour |
 | `AI_PROVIDER_SSL_VERIFY` | No | `true` | Set to `false` to skip TLS certificate verification on AI provider calls (self-signed corporate proxy or internal gateway). Only affects the copilot, not database connections |
+| `ANTHROPIC_API_KEY` | No | — | Fallback for `AI_API_KEY`; alone, selects `anthropic` |
+| `OPENAI_API_KEY` | No | — | Fallback for `AI_API_KEY`; alone, selects `openai` |
+
+`OLLAMA_*`, `AZURE_OPENAI_*`, `MISTRAL_API_KEY` and the `*_MODEL` variables are no longer read since v0.2.4 — see [AI Copilot › Migrating from v0.2.3](/dblumi/features/ai-copilot/#migrating-from-v023).
 
 ## SMTP (password reset)
 

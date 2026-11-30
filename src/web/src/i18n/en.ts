@@ -322,7 +322,7 @@ export const en = {
   'copilot.insertToEditor': 'Insert into editor',
   'copilot.errorContact': 'Unable to contact the copilot.',
   'copilot.subtitleOpenai': 'OpenAI',
-  'copilot.subtitleAzure': 'Azure OpenAI',
+  'copilot.subtitleCompatible': 'OpenAI-compatible',
   'copilot.subtitleMistral': 'Mistral',
   'copilot.regenerate': 'Regenerate',
   'copilot.clear': 'Clear conversation',

@@ -23,6 +23,7 @@ import {
   type InferredType,
 } from '@/lib/file-parsers'
 import { executeImport, mapColumns, type ImportProgress } from '@/api/data-import'
+import { useCopilotInfo } from '@/api/settings'
 import type { SchemaTable } from '@/api/connections'
 
 type Step = 'upload' | 'configure' | 'import'
@@ -56,6 +57,7 @@ const ACCEPTED = '.csv,.txt,.tsv,.json,.xml,.xls,.xlsx'
 
 export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: Props) {
   const { t } = useI18n()
+  const { data: copilotInfo } = useCopilotInfo()
 
   // ── Step state ──
   const [step, setStep] = useState<Step>('upload')
@@ -423,7 +425,7 @@ export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: P
                 <Label className="text-xs">
                   {t('import.columns')} ({includedCount}/{columns.length})
                 </Label>
-                {matchedTable && (
+                {matchedTable && copilotInfo?.enabled && (
                   <Button
                     type="button"
                     variant="ghost"

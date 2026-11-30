@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { authMiddleware } from '../middleware/auth.js'
-import { getActiveProvider } from '../services/copilot.service.js'
+import { aiSettings } from '../lib/ai-provider.js'
 import { config } from '../config.js'
 import { isSmtpConfigured } from '../lib/mailer.js'
 import type { AuthVariables } from '../middleware/auth.js'
@@ -19,17 +19,8 @@ settingsRouter.get('/auth-providers', (c) => {
 
 // Protected routes
 settingsRouter.get('/copilot-info', authMiddleware, (c) => {
-  const provider = getActiveProvider()
-  const model = provider === 'ollama'
-    ? (config.OLLAMA_MODEL ?? 'llama3.2')
-    : provider === 'openai'
-    ? (config.OPENAI_MODEL ?? 'gpt-4o')
-    : provider === 'azure-openai'
-    ? (config.AZURE_OPENAI_DEPLOYMENT ?? 'gpt-4o')
-    : provider === 'mistral'
-    ? (config.MISTRAL_MODEL ?? 'mistral-large-latest')
-    : (config.ANTHROPIC_MODEL ?? 'claude-sonnet-4')
-  return c.json({ provider, model })
+  const { provider, model, enabled, hourlyQuota } = aiSettings()
+  return c.json({ provider, model, enabled, hourlyQuota })
 })
 
 export { settingsRouter }

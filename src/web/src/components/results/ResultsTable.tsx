@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useI18n } from '@/i18n'
+import { useCopilotInfo } from '@/api/settings'
 import {
   DndContext,
   PointerSensor,
@@ -753,6 +754,7 @@ function RecordSheet({ open, mode, editRow, onClose, columns, driver, keys }: {
 // ── Main component ───────────────────────────────
 export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) {
   const { t } = useI18n()
+  const { data: copilotInfo } = useCopilotInfo()
   const { tabs, activeTabId, activeConnectionId, connectionDrivers, goToPage, setResultPageSize, reloadTab, sortByColumn, sortByMulti, executeQuery, executeSql, pendingCsvImport, setPendingCsvImport, setTabFilters } = useEditorStore()
   const tab = tabs.find((t) => t.id === activeTabId)
   const result = tab?.result
@@ -1235,7 +1237,7 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
             <AlertCircle className="h-4 w-4 text-destructive flex-shrink-0" />
             <span className="text-xs text-destructive">{error ?? t('results.error')}</span>
           </div>
-          {activeConnectionId && error && (
+          {activeConnectionId && error && copilotInfo?.enabled && (
             <button
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs text-primary hover:bg-primary/10 transition-colors border border-primary/20"
               onClick={() => {

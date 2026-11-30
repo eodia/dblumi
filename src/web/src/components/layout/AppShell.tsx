@@ -131,6 +131,7 @@ import { SaveQueryModal } from '@/components/saved-queries/SaveQueryModal'
 import { CommandPalette } from '@/components/command-palette/CommandPalette'
 import { SavedQueriesPanel } from '@/components/saved-queries/SavedQueriesPanel'
 import { CopilotPanel } from '@/components/copilot/CopilotPanel'
+import { useCopilotInfo } from '@/api/settings'
 import { CollabChat } from '@/components/editor/CollabChat'
 import { AdminPage } from '@/components/admin/AdminPage'
 import { OverviewPage } from '@/components/overview/OverviewPage'
@@ -747,6 +748,7 @@ function UnsavedChangesDialog({ onSave, onSaveNew }: { onSave: (tabId: string) =
 // ── Unified tab bar (query + table tabs together) ────────────────────────
 function UnifiedTabBar({ onSave, onSaveAs, onToggleCopilot, copilotOpen }: { onSave: () => void; onSaveAs: () => void; onToggleCopilot: () => void; copilotOpen: boolean }) {
   const { t } = useI18n()
+  const { data: copilotInfo } = useCopilotInfo()
   const { tabs, activeTabId, setActiveTab, addTab, closeTab, closeOthers, closeToLeft, closeToRight, closeAll, reorderTabs, executeQuery, executeSelection, selection, activeConnectionId } = useEditorStore()
   const activeTab = tabs.find((t) => t.id === activeTabId)
   const isRunning = activeTab?.result.status === 'running'
@@ -872,7 +874,8 @@ function UnifiedTabBar({ onSave, onSaveAs, onToggleCopilot, copilotOpen }: { onS
         )}
 
         {/* Copilot toggle */}
-        <div className="w-px h-4 bg-border-subtle" />
+        {copilotInfo?.enabled && <div className="w-px h-4 bg-border-subtle" />}
+        {copilotInfo?.enabled && (
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -887,6 +890,7 @@ function UnifiedTabBar({ onSave, onSaveAs, onToggleCopilot, copilotOpen }: { onS
           </TooltipTrigger>
           <TooltipContent>{t('copilot.tooltip')}</TooltipContent>
         </Tooltip>
+        )}
       </div>
     </div>
   )

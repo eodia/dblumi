@@ -27,18 +27,16 @@ title: Variables d'environnement
 
 | Variable | Obligatoire | Defaut | Description |
 |----------|-------------|--------|-------------|
-| `ANTHROPIC_API_KEY` | Non | — | Cle API Anthropic pour les modeles Claude |
-| `ANTHROPIC_MODEL` | Non | `claude-sonnet-4-20250514` | Nom du modele Anthropic |
-| `MISTRAL_API_KEY` | Non | — | Cle API Mistral (utilisee via l'API Mistral compatible OpenAI) |
-| `MISTRAL_MODEL` | Non | `mistral-large-latest` | Nom du modele Mistral |
-| `OPENAI_API_KEY` | Non | — | Cle API OpenAI |
-| `OPENAI_MODEL` | Non | `gpt-4o` | Nom du modele OpenAI |
-| `AZURE_OPENAI_API_KEY` | Non | — | Cle API Azure OpenAI |
-| `AZURE_OPENAI_ENDPOINT` | Non | — | URL de l'endpoint Azure OpenAI |
-| `AZURE_OPENAI_DEPLOYMENT` | Non | — | Nom du deploiement Azure OpenAI |
-| `OLLAMA_BASE_URL` | Non | — | URL du serveur Ollama (ex : `http://localhost:11434`) |
-| `OLLAMA_MODEL` | Non | — | Nom du modele Ollama (ex : `codestral`, `llama3.1`) |
+| `AI_PROVIDER` | Non | `anthropic` si `ANTHROPIC_API_KEY` est definie, sinon `openai` si `OPENAI_API_KEY` l'est, sinon `none` | `anthropic`, `openai`, `mistral`, `openai-compatible` ou `none` |
+| `AI_API_KEY` | Non | `ANTHROPIC_API_KEY`, sinon `OPENAI_API_KEY` | La cle du fournisseur. Sans cle, le copilote est desactive |
+| `AI_MODEL` | Non | `claude-sonnet-5-5` (Anthropic), `mistral-large-latest` (Mistral), `gpt-4.1` (les autres) | Le modele |
+| `AI_BASE_URL` | Pour `openai-compatible` | L'adresse du fournisseur | Ce qui precede `/chat/completions` (Azure OpenAI, une passerelle, Ollama…) ; pour `anthropic`, ce qui precede `/v1/messages` |
+| `AI_HOURLY_QUOTA` | Non | — (illimite) | Messages du copilote par personne et par heure |
 | `AI_PROVIDER_SSL_VERIFY` | Non | `true` | Mettre a `false` pour desactiver la verification des certificats TLS lors des appels au provider IA (proxy d'entreprise ou passerelle interne auto-signes). N'affecte que le copilot, pas les connexions aux bases |
+| `ANTHROPIC_API_KEY` | Non | — | Repli de `AI_API_KEY` ; seule, choisit `anthropic` |
+| `OPENAI_API_KEY` | Non | — | Repli de `AI_API_KEY` ; seule, choisit `openai` |
+
+`OLLAMA_*`, `AZURE_OPENAI_*`, `MISTRAL_API_KEY` et les variables `*_MODEL` ne sont plus lues depuis la v0.2.4 — voir [Copilot IA › Migrer depuis la v0.2.3](/dblumi/fr/features/ai-copilot/#migrer-depuis-la-v023).
 
 ## SMTP (reinitialisation de mot de passe)
 

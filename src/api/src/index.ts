@@ -9,9 +9,34 @@ import { handleCollabConnection } from './collab/collab-server.js'
 import { db } from './db/index.js'
 import { users } from './db/schema.js'
 import { eq } from 'drizzle-orm'
+import { aiSettings, aiDisabledReason, legacyAiVariables } from './lib/ai-provider.js'
+
+function logAiConfiguration(): void {
+  const ai = aiSettings()
+  const legacy = legacyAiVariables()
+  if (legacy.length > 0) {
+    logger.warn(
+      { variables: legacy },
+      'Obsolete AI variables are ignored — configure the copilot with AI_PROVIDER, AI_API_KEY, AI_MODEL and AI_BASE_URL',
+    )
+  }
+  const reason = aiDisabledReason(ai)
+  if (reason) {
+    logger.info(`AI copilot disabled: ${reason}`)
+    return
+  }
+  logger.info(
+    { provider: ai.provider, model: ai.model, baseURL: ai.baseURL, hourlyQuota: ai.hourlyQuota ?? 'unlimited' },
+    'AI copilot enabled',
+  )
+  if (!ai.sslVerify) {
+    logger.warn('AI_PROVIDER_SSL_VERIFY=false: the AI provider TLS certificate is not verified (AI calls only)')
+  }
+}
 
 async function main() {
   await runMigrations()
+  logAiConfiguration()
 
   const server = serve(
     {
