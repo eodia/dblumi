@@ -23,6 +23,32 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       <article class="release">
         <div class="release-hdr">
           <span class="tag">Dernière</span>
+          <h2>v0.2.4</h2>
+          <time>Novembre 2026</time>
+        </div>
+
+        <section>
+          <h3>⚠️ Changement incompatible — configuration du copilot IA</h3>
+          <ul>
+            <li>Le copilot se configure désormais avec <code>AI_PROVIDER</code> (<code>anthropic</code>, <code>openai</code>, <code>mistral</code>, <code>openai-compatible</code> ou <code>none</code>), <code>AI_API_KEY</code>, <code>AI_MODEL</code> et <code>AI_BASE_URL</code></li>
+            <li><code>OLLAMA_BASE_URL</code>, <code>OLLAMA_MODEL</code>, <code>AZURE_OPENAI_API_KEY</code>, <code>AZURE_OPENAI_ENDPOINT</code>, <code>AZURE_OPENAI_DEPLOYMENT</code>, <code>MISTRAL_API_KEY</code>, <code>MISTRAL_MODEL</code>, <code>ANTHROPIC_MODEL</code> et <code>OPENAI_MODEL</code> ne sont plus lues : le serveur les signale au démarrage si elles sont encore définies. Azure OpenAI et Ollama passent par <code>AI_PROVIDER=openai-compatible</code> avec <code>AI_BASE_URL</code> — voir le <a href={`${base}/fr/features/ai-copilot/#migrer-depuis-la-v023`}>tableau de migration</a></li>
+            <li><code>ANTHROPIC_API_KEY</code> ou <code>OPENAI_API_KEY</code> seules activent toujours le copilot, mais les modèles par défaut changent (<code>claude-sonnet-5-5</code>, <code>gpt-4.1</code>) : définissez <code>AI_MODEL</code> pour garder le vôtre</li>
+            <li>Une clé est désormais toujours nécessaire, <code>openai-compatible</code> compris : donnez une valeur quelconque pour Ollama, par exemple <code>AI_API_KEY=ollama</code></li>
+          </ul>
+        </section>
+
+        <section>
+          <h3>Améliorations</h3>
+          <ul>
+            <li>Tout serveur qui parle l'API d'OpenAI — passerelle d'entreprise, vLLM, LiteLLM… — peut servir le copilot via <code>openai-compatible</code></li>
+            <li>Nouvelle variable <code>AI_HOURLY_QUOTA</code> (facultative, illimité par défaut) : messages du copilot par personne et par heure</li>
+            <li>Sans fournisseur configuré, les boutons du copilot sont masqués au lieu d'échouer à l'usage</li>
+          </ul>
+        </section>
+      </article>
+
+      <article class="release">
+        <div class="release-hdr">
           <h2>v0.2.3</h2>
           <time>Octobre 2026</time>
         </div>

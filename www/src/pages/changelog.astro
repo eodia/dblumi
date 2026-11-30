@@ -23,6 +23,32 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       <article class="release">
         <div class="release-hdr">
           <span class="tag">Latest</span>
+          <h2>v0.2.4</h2>
+          <time>November 2026</time>
+        </div>
+
+        <section>
+          <h3>⚠️ Breaking change — AI copilot configuration</h3>
+          <ul>
+            <li>The copilot is now configured with <code>AI_PROVIDER</code> (<code>anthropic</code>, <code>openai</code>, <code>mistral</code>, <code>openai-compatible</code> or <code>none</code>), <code>AI_API_KEY</code>, <code>AI_MODEL</code> and <code>AI_BASE_URL</code></li>
+            <li><code>OLLAMA_BASE_URL</code>, <code>OLLAMA_MODEL</code>, <code>AZURE_OPENAI_API_KEY</code>, <code>AZURE_OPENAI_ENDPOINT</code>, <code>AZURE_OPENAI_DEPLOYMENT</code>, <code>MISTRAL_API_KEY</code>, <code>MISTRAL_MODEL</code>, <code>ANTHROPIC_MODEL</code> and <code>OPENAI_MODEL</code> are no longer read: the server lists them at startup if they are still set. Azure OpenAI and Ollama go through <code>AI_PROVIDER=openai-compatible</code> with <code>AI_BASE_URL</code> — see the <a href={`${base}/features/ai-copilot/#migrating-from-v023`}>migration table</a></li>
+            <li><code>ANTHROPIC_API_KEY</code> or <code>OPENAI_API_KEY</code> alone still enable the copilot, but the default models changed (<code>claude-sonnet-5-5</code>, <code>gpt-4.1</code>): set <code>AI_MODEL</code> to keep yours</li>
+            <li>A key is now always required, <code>openai-compatible</code> included: give Ollama any value, e.g. <code>AI_API_KEY=ollama</code></li>
+          </ul>
+        </section>
+
+        <section>
+          <h3>Improvements</h3>
+          <ul>
+            <li>Any server that speaks OpenAI's API — a corporate gateway, vLLM, LiteLLM… — can serve the copilot through <code>openai-compatible</code></li>
+            <li>New <code>AI_HOURLY_QUOTA</code> (optional, unlimited by default): copilot messages per person per hour</li>
+            <li>Without a configured provider, the copilot's buttons are hidden instead of failing on use</li>
+          </ul>
+        </section>
+      </article>
+
+      <article class="release">
+        <div class="release-hdr">
           <h2>v0.2.3</h2>
           <time>October 2026</time>
         </div>
