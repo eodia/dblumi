@@ -1,0 +1,14 @@
+**/node_modules
+**/dist
+src/server/target
+.git
+.github
+data
+e2e
+test-results
+playwright-report
+www
+*.db
+*.log
+.env
+.env.*

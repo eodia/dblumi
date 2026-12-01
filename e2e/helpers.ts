@@ -6,7 +6,7 @@ export async function registerAndLogin(page: Page) {
   await page.goto('/')
 
   // Wait for the auth page to load
-  await expect(page.locator('text=dblumi')).toBeVisible({ timeout: 10_000 })
+  await expect(page.getByRole('img', { name: 'dblumi' })).toBeVisible({ timeout: 10_000 })
 
   // Check if we're on login or register page
   const nameField = page.locator('input#name')

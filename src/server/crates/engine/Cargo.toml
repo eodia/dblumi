@@ -1,0 +1,40 @@
+[package]
+name = "dblumi-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dblumi_engine"
+
+[dependencies]
+dblumi_base = { workspace = true }
+dblumi_driver = { workspace = true }
+dblumi_drv_postgres = { workspace = true }
+dblumi_drv_sqlite = { workspace = true }
+dblumi_drv_mysql = { workspace = true }
+dblumi_drv_mssql = { workspace = true }
+dblumi_drv_oracle = { workspace = true }
+dblumi_drv_trino = { workspace = true }
+dblumi_drv_snowflake = { workspace = true }
+dblumi_drv_mongodb = { workspace = true }
+dblumi_drv_redis = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+log = { workspace = true }
+regex = { workspace = true }
+url = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
+
+[features]
+oracle = ["dblumi_drv_oracle/oracle"]
+
+[dev-dependencies]
+tower = { workspace = true }
+http-body-util = { workspace = true }
+chrono = { workspace = true }
+sqlite = { workspace = true }

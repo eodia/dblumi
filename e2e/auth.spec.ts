@@ -3,7 +3,7 @@ import { test, expect } from '@playwright/test'
 test.describe('Authentication', () => {
   test('should show login page by default', async ({ page }) => {
     await page.goto('/')
-    await expect(page.locator('text=dblumi')).toBeVisible()
+    await expect(page.getByRole('img', { name: 'dblumi' })).toBeVisible()
     await expect(page.locator('input[type="email"]')).toBeVisible()
     await expect(page.locator('input[type="password"]')).toBeVisible()
   })

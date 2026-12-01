@@ -1,16 +1,14 @@
-# Utilisé pour le développement local — monte le code source
-# Usage: docker-compose -f docker-compose.dev.yml up
+# Utilisé pour le développement local — l'image complète, catalogue dans ./data
+# Usage: docker-compose -f docker-compose.dev.yml up --build
 name: dblumi-dev
 
 services:
   app:
     build:
       context: .
-      target: api-builder
     ports:
       - "3000:3000"
     volumes:
-      - ./src:/app/src
       - ./data:/data
     environment:
       - NODE_ENV=development
@@ -42,4 +40,3 @@ services:
       - SMTP_USER=${SMTP_USER:-}
       - SMTP_PASS=${SMTP_PASS:-}
       - SMTP_FROM=${SMTP_FROM:-}
-    command: node --watch src/api/dist/index.js

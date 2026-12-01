@@ -99,33 +99,27 @@ Open [http://localhost:3000](http://localhost:3000) and create your admin accoun
 
 ### From source
 
-Requirements: Node.js 22+, pnpm 9+
+Requirements: Node.js 22+ and pnpm 9+ (web app), Rust stable (server)
 
 ```bash
 git clone https://github.com/eodia/dblumi.git
 cd dblumi
-node scripts/launch.mjs
+cp .env.example .env   # then set JWT_SECRET and DBLUMI_ENCRYPTION_KEY
+pnpm install
+pnpm dev
 ```
 
-The launcher checks your toolchain, creates a `.env` with freshly generated secrets,
-installs dependencies, builds the shared package, and starts both servers.
-The app runs on `http://localhost:5173` (frontend) and `http://localhost:3000` (API).
-
-| Command | What it does |
-|---------|--------------|
-| `pnpm launch` | Prepare the workspace, then start API + web in dev mode |
-| `pnpm launch:prod` | Build everything, then serve the app from the API on port 3000 |
-| `pnpm launch:check` | Run every check without starting anything |
-
-`--skip-install` bypasses the dependency step. `pnpm dev` still works if you prefer to
-handle setup yourself.
+The app runs on `http://localhost:5173` (frontend) and `http://localhost:3000` (server).
+The server reads `.env` from the repository root. Oracle connections need the
+[Oracle Instant Client](https://www.oracle.com/database/technologies/instant-client.html)
+and a build with `--features oracle` (the Docker image includes both).
 
 ## Architecture
 
 ```
 dblumi/
   src/
-    api/        Hono.js REST API + Drizzle ORM + SQLite
+    server/     Rust server (axum): REST API, WebSocket collaboration, SQLite or PostgreSQL catalog, database drivers
     web/        React + TypeScript + Tailwind + shadcn/ui
     shared/     Shared types & utilities
   www/          Documentation site (Astro Starlight)
@@ -134,9 +128,9 @@ dblumi/
 | Layer    | Stack |
 |----------|-------|
 | Frontend | React, TypeScript, CodeMirror, TanStack Query, Tailwind CSS, shadcn/ui |
-| Backend  | Hono.js, Drizzle ORM, SQLite (app data) |
-| DB Drivers | pg, mysql2, oracledb, mssql, @libsql/client, trino-client, snowflake-sdk, mongodb, @redis/client |
-| Infra    | Docker, Node.js 22 |
+| Backend  | Rust, axum, tokio, SQLite or PostgreSQL (app data) |
+| DB Drivers | tokio-postgres, mysql_async, sibyl (Oracle Instant Client), tiberius, SQLite, Trino and Snowflake REST, mongodb, redis |
+| Infra    | Docker (Debian bookworm-slim) |
 
 ## Environment Variables
 
@@ -145,6 +139,7 @@ dblumi/
 | `JWT_SECRET` | Yes | Secret for signing JWT tokens |
 | `DBLUMI_ENCRYPTION_KEY` | Yes | Key for encrypting database credentials |
 | `DATABASE_PATH` | No | SQLite database path (default: `./data/dblumi.db`) |
+| `DATABASE_URL` | No | A PostgreSQL 16+ catalog instead of the SQLite file (`postgres://…`); see `docker-compose.postgres.yml` |
 | `SQLITE_ALLOWED_DIR` | No | When set, SQLite connections may only open files inside this directory (dblumi's own database is always refused) |
 | `BASE_URL` | No | Public URL (default: `http://localhost:3000`) |
 | `GITHUB_CLIENT_ID` | No | GitHub OAuth client ID |
@@ -164,17 +159,17 @@ See the full reference in the [docs](https://eodia.github.io/dblumi/self-hosting
 
 ## Supported Databases
 
-| Database   | Driver   | Status |
-|------------|----------|--------|
-| PostgreSQL | `pg`     | Stable |
-| MySQL      | `mysql2` | Stable |
-| Oracle     | `oracledb` | Stable |
-| SQLite     | `@libsql/client` | Stable |
-| Trino      | `trino-client` | Stable |
-| MongoDB    | `mongodb` | Beta — host, or `mongodb://` / `mongodb+srv://` URI (Atlas, replica sets) |
-| SQL Server | `mssql` | Beta — SQL Server 2016+ and Azure SQL; `server\instance` for named instances |
-| Snowflake  | `snowflake-sdk` | Beta — password or key-pair authentication, warehouse and role per connection |
-| Redis      | `@redis/client` | Beta — Redis 5+, `redis://` / `rediss://` URLs; key prefixes shown as tables |
+| Database   | Status |
+|------------|--------|
+| PostgreSQL | Stable |
+| MySQL      | Stable |
+| Oracle     | Stable — Oracle Database 12.1+, through Oracle Instant Client 21 (bundled in the Docker image) |
+| SQLite     | Stable |
+| Trino      | Stable |
+| MongoDB    | Beta — host, or `mongodb://` / `mongodb+srv://` URI (Atlas, replica sets) |
+| SQL Server | Beta — SQL Server 2016+ and Azure SQL; `server\instance` for named instances |
+| Snowflake  | Beta — password or key-pair authentication, warehouse and role per connection |
+| Redis      | Beta — Redis 5+, `redis://` / `rediss://` URLs; key prefixes shown as tables |
 
 ## Development
 
@@ -182,7 +177,7 @@ See the full reference in the [docs](https://eodia.github.io/dblumi/self-hosting
 # Install dependencies
 pnpm install
 
-# Start dev servers (API + frontend)
+# Start dev servers (Rust server + frontend)
 pnpm dev
 
 # Type checking

@@ -25,7 +25,7 @@ export const DEFAULT_PORTS: Partial<Record<DbDriver, number>> = {
 
 /**
  * What the UI offers per driver. Mirrors DRIVER_SUPPORT in the API
- * (src/api/src/lib/drivers.ts): an entry point the API refuses must not be shown.
+ * (src/server/crates/driver/src/types.rs): an entry point the API refuses must not be shown.
  */
 export const DRIVER_CAPS: Record<DbDriver, {
   /** TableStructureEditor — it only emits PostgreSQL / MySQL / Oracle / SQLite DDL. */

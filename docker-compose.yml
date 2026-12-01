@@ -9,6 +9,8 @@ services:
       - dblumi-data:/data
     environment:
       - DATABASE_PATH=/data/dblumi.db
+      # A PostgreSQL 16+ catalog instead of the SQLite file (see docker-compose.postgres.yml)
+      - DATABASE_URL=${DATABASE_URL:-}
       - DBLUMI_ENCRYPTION_KEY=${DBLUMI_ENCRYPTION_KEY}
       - JWT_SECRET=${JWT_SECRET}
       - BASE_URL=${BASE_URL:-http://localhost:3000}

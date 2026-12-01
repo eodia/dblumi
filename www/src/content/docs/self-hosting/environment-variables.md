@@ -10,6 +10,21 @@ title: Environment variables
 | `PORT` | No | `3000` | Port the server listens on |
 | `DATA_DIR` | No | `./data` | Directory for the SQLite database and encrypted credentials |
 
+## Catalog database
+
+dblumi keeps its own data (users, connections, saved queries…) in a SQLite file by default. Set `DATABASE_URL` to keep it in PostgreSQL instead — a container beside dblumi, or a server of your company.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DATABASE_PATH` | `./data/dblumi.db` | The SQLite catalog, when `DATABASE_URL` is not set |
+| `DATABASE_URL` | — (SQLite) | A PostgreSQL 16+ database of your own: `postgres://user:password@host:5432/dblumi`. With `docker-compose.postgres.yml`: the `db` container |
+| `POSTGRES_USER` | `dblumi` | `docker-compose.postgres.yml` only: PostgreSQL role |
+| `POSTGRES_PASSWORD` | — (required) | `docker-compose.postgres.yml` only: its password (letters and digits, or URL-encoded) |
+| `POSTGRES_DB` | `dblumi` | `docker-compose.postgres.yml` only: PostgreSQL database |
+| `POSTGRES_PORT` | `5432` | `docker-compose.postgres.yml` only: port published on 127.0.0.1 |
+
+`DATABASE_URL` accepts `sslmode`: `disable`, `prefer` (default) and `require` encrypt without checking the certificate, as libpq does; `verify-ca` and `verify-full` check it against the system's certificates and `sslrootcert` (a PEM file). The tables are created at startup. To move an existing SQLite catalog to an empty PostgreSQL one: `dblumi-server import-sqlite [path]`, with `DATABASE_URL` set.
+
 ## Authentication
 
 | Variable | Required | Description |

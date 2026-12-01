@@ -24,11 +24,12 @@ export default defineConfig({
 
   webServer: [
     {
-      command: 'pnpm --filter @dblumi/api dev',
+      command: 'pnpm run dev:server',
       port: 3000,
       reuseExistingServer: !process.env.CI,
       cwd: '.',
-      timeout: 15_000,
+      // The first run compiles the server.
+      timeout: 600_000,
     },
     {
       command: 'pnpm --filter @dblumi/web dev',

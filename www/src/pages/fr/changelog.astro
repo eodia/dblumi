@@ -23,6 +23,40 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       <article class="release">
         <div class="release-hdr">
           <span class="tag">Dernière</span>
+          <h2>v0.3.0</h2>
+          <time>Décembre 2026</time>
+        </div>
+
+        <section>
+          <h3>⚠️ Changement majeur — un nouveau serveur, écrit en Rust</h3>
+          <ul>
+            <li>Le serveur de dblumi est réécrit en Rust : un seul binaire, moins de mémoire, un démarrage immédiat. L'API, les écrans et les données ne changent pas : le catalogue des versions précédentes est repris tel quel, au même emplacement</li>
+            <li>L'image Docker repose désormais sur Debian bookworm-slim (au lieu d'Alpine) et ne contient plus Node.js : une image dérivée de <code>eodia/dblumi</code> qui utilise <code>apk</code> ou <code>node</code> doit être adaptée</li>
+            <li>Les connexions Oracle passent par Oracle Instant Client 21, inclus dans l'image (Oracle Database 12.1 et plus, comme avant). Depuis les sources, Oracle demande Instant Client et une compilation avec <code>--features oracle</code></li>
+            <li>Depuis les sources : Rust stable est nécessaire, <code>pnpm dev</code> lance le serveur Rust, qui lit le <code>.env</code> à la racine du dépôt</li>
+          </ul>
+        </section>
+
+        <section>
+          <h3>Nouveautés</h3>
+          <ul>
+            <li>Le catalogue de dblumi peut être dans PostgreSQL 16+ au lieu du fichier SQLite : <code>DATABASE_URL</code> vers un serveur de l'entreprise, ou un conteneur <code>db</code> avec <code>docker-compose.postgres.yml</code> (<code>POSTGRES_USER</code>, <code>POSTGRES_PASSWORD</code>, <code>POSTGRES_DB</code>, <code>POSTGRES_PORT</code>). SQLite reste le défaut</li>
+            <li><code>dblumi-server import-sqlite</code> recopie un catalogue SQLite existant dans un PostgreSQL vide</li>
+          </ul>
+        </section>
+
+        <section>
+          <h3>Différences de comportement</h3>
+          <ul>
+            <li>MySQL : un texte contenant plusieurs instructions les exécute toutes et affiche le premier résultat, au lieu d'être refusé</li>
+            <li>Oracle : les CLOB s'affichent en texte dans les résultats et les dumps (au lieu de <code>[object Object]</code>)</li>
+            <li>SQL Server : les colonnes <code>sql_variant</code>, <code>geography</code>, <code>geometry</code> et <code>hierarchyid</code> ne sont pas encore lisibles — convertissez-les dans la requête (<code>CAST(… AS nvarchar(max))</code>, <code>.STAsText()</code>)</li>
+          </ul>
+        </section>
+      </article>
+
+      <article class="release">
+        <div class="release-hdr">
           <h2>v0.2.4</h2>
           <time>Novembre 2026</time>
         </div>

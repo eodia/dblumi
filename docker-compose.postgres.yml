@@ -1,0 +1,46 @@
+# dblumi with its catalog in PostgreSQL instead of the SQLite file, the
+# database in a container beside it:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+#
+# POSTGRES_PASSWORD is required (in .env); POSTGRES_USER, POSTGRES_DB and
+# POSTGRES_PORT have defaults. The database is published on 127.0.0.1 only, for
+# psql and your SQL tools.
+#
+# A PostgreSQL 16+ of your own (a company server): no need for this file, set
+# DATABASE_URL in .env and use docker-compose.yml alone.
+#
+# Moving an existing SQLite catalog over, once, before the first start:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d db
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml run --rm app dblumi-server import-sqlite
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dblumi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-dblumi}
+    volumes:
+      - dblumi-postgres:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      # Over TCP: during initdb the image runs a temporary server on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  app:
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # The password goes into a URL: letters and digits only, or URL-encoded.
+      - DATABASE_URL=${DATABASE_URL:-postgres://${POSTGRES_USER:-dblumi}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-dblumi}?sslmode=disable}
+
+volumes:
+  dblumi-postgres:

@@ -1,0 +1,5 @@
+# GNU toolchain without Visual Studio: the linker comes from WinLibs (MinGW-w64,
+# %LOCALAPPDATA%\mingw64\bin), first in PATH while cargo runs — see README.md.
+[target.x86_64-pc-windows-gnu]
+linker = "gcc"
+rustflags = ["-C", "link-self-contained=no"]

@@ -1,0 +1,22 @@
+﻿[package]
+name = "dblumi-docs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dblumi_docs"
+
+[dependencies]
+dblumi_base = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
+http-body-util = { workspace = true }

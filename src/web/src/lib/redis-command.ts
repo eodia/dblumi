@@ -1,6 +1,6 @@
 /**
  * redis-cli text helpers. The API parses and runs the commands
- * (src/api/src/lib/redis-command.ts); the client only writes and splits them.
+ * (src/server/crates/drv-redis/src/command.rs); the client only writes and splits them.
  */
 
 /** Blank lines and `#` / `//` comments carry no command. */

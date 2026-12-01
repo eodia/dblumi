@@ -1,0 +1,30 @@
+[package]
+name = "dblumi-drv-snowflake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dblumi_drv_snowflake"
+
+[dependencies]
+dblumi_driver = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+reqwest = { workspace = true }
+regex = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+# Session TIMEZONE of TIMESTAMP_LTZ values (moment-timezone in snowflake-sdk).
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+# Key-pair authentication (RS256 JWT), already in the tree through rustls.
+ring = "0.17"
+# Result chunks are stored gzip-compressed.
+flate2 = "1"
+
+[dev-dependencies]
+axum = { workspace = true }

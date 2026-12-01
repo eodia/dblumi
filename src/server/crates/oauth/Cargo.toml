@@ -1,0 +1,29 @@
+﻿[package]
+name = "dblumi-oauth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dblumi_oauth"
+
+[dependencies]
+dblumi_base = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+log = { workspace = true }
+sqlite = { workspace = true }
+reqwest = { workspace = true }
+url = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+
+
+[dev-dependencies]
+tower = { workspace = true }
+http-body-util = { workspace = true }

@@ -23,6 +23,40 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       <article class="release">
         <div class="release-hdr">
           <span class="tag">Latest</span>
+          <h2>v0.3.0</h2>
+          <time>December 2026</time>
+        </div>
+
+        <section>
+          <h3>⚠️ Breaking change — a new server, written in Rust</h3>
+          <ul>
+            <li>dblumi's server is rewritten in Rust: a single binary, less memory, instant startup. The API, the screens and your data are unchanged: the catalog of earlier versions is picked up as is, in the same place</li>
+            <li>The Docker image is now based on Debian bookworm-slim (instead of Alpine) and no longer contains Node.js: an image derived from <code>eodia/dblumi</code> that uses <code>apk</code> or <code>node</code> must be adapted</li>
+            <li>Oracle connections go through Oracle Instant Client 21, bundled in the image (Oracle Database 12.1 and later, as before). From source, Oracle needs Instant Client and a build with <code>--features oracle</code></li>
+            <li>From source: Rust stable is required, and <code>pnpm dev</code> starts the Rust server, which reads the <code>.env</code> at the root of the repository</li>
+          </ul>
+        </section>
+
+        <section>
+          <h3>New</h3>
+          <ul>
+            <li>dblumi's own catalog can live in PostgreSQL 16+ instead of the SQLite file: set <code>DATABASE_URL</code> to a company server, or start a <code>db</code> container with <code>docker-compose.postgres.yml</code> (<code>POSTGRES_USER</code>, <code>POSTGRES_PASSWORD</code>, <code>POSTGRES_DB</code>, <code>POSTGRES_PORT</code>). SQLite stays the default</li>
+            <li><code>dblumi-server import-sqlite</code> copies an existing SQLite catalog into an empty PostgreSQL one</li>
+          </ul>
+        </section>
+
+        <section>
+          <h3>Behaviour changes</h3>
+          <ul>
+            <li>MySQL: a text with several statements runs them all and shows the first result, instead of being refused</li>
+            <li>Oracle: CLOBs show as text in results and dumps (instead of <code>[object Object]</code>)</li>
+            <li>SQL Server: <code>sql_variant</code>, <code>geography</code>, <code>geometry</code> and <code>hierarchyid</code> columns cannot be read yet — convert them in the query (<code>CAST(… AS nvarchar(max))</code>, <code>.STAsText()</code>)</li>
+          </ul>
+        </section>
+      </article>
+
+      <article class="release">
+        <div class="release-hdr">
           <h2>v0.2.4</h2>
           <time>November 2026</time>
         </div>

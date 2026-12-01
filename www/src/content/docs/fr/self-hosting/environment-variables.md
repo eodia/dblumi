@@ -10,6 +10,21 @@ title: Variables d'environnement
 | `PORT` | Non | `3000` | Port d'ecoute du serveur |
 | `DATA_DIR` | Non | `./data` | Repertoire pour la base SQLite et les identifiants chiffres |
 
+## Base du catalogue
+
+dblumi garde ses propres données (utilisateurs, connexions, requêtes enregistrées…) dans un fichier SQLite par défaut. Définissez `DATABASE_URL` pour les garder dans PostgreSQL : un conteneur à côté de dblumi, ou un serveur de votre entreprise.
+
+| Variable | Défaut | Rôle |
+|----------|--------|------|
+| `DATABASE_PATH` | `./data/dblumi.db` | le catalogue SQLite, sans `DATABASE_URL` |
+| `DATABASE_URL` | — (SQLite) | une base PostgreSQL 16+ à vous : `postgres://utilisateur:motdepasse@hote:5432/dblumi`. Avec `docker-compose.postgres.yml` : le conteneur `db` |
+| `POSTGRES_USER` | `dblumi` | `docker-compose.postgres.yml` seulement : rôle PostgreSQL |
+| `POSTGRES_PASSWORD` | — (obligatoire) | `docker-compose.postgres.yml` seulement : son mot de passe (lettres et chiffres, ou encodé pour une URL) |
+| `POSTGRES_DB` | `dblumi` | `docker-compose.postgres.yml` seulement : base PostgreSQL |
+| `POSTGRES_PORT` | `5432` | `docker-compose.postgres.yml` seulement : port publié sur 127.0.0.1 |
+
+`DATABASE_URL` accepte `sslmode` : `disable`, `prefer` (par défaut) et `require` chiffrent sans vérifier le certificat, comme libpq ; `verify-ca` et `verify-full` le vérifient avec les certificats du système et `sslrootcert` (un fichier PEM). Les tables sont créées au démarrage. Pour passer un catalogue SQLite existant dans un PostgreSQL vide : `dblumi-server import-sqlite [chemin]`, `DATABASE_URL` définie.
+
 ## Authentification
 
 | Variable | Obligatoire | Description |

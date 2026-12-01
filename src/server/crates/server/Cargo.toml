@@ -1,0 +1,41 @@
+[package]
+name = "dblumi-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dblumi_server"
+
+[[bin]]
+name = "dblumi-server"
+path = "src/main.rs"
+
+[dependencies]
+dblumi_base = { workspace = true }
+dblumi_engine = { workspace = true }
+dblumi_admin = { workspace = true }
+dblumi_saved = { workspace = true }
+dblumi_oauth = { workspace = true }
+dblumi_docs = { workspace = true }
+dblumi_copilot = { workspace = true }
+dblumi_transfer = { workspace = true }
+dblumi_dbusers = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+http-body-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlite = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+log = { workspace = true }
+
+[features]
+oracle = ["dblumi_engine/oracle"]
+

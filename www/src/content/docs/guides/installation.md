@@ -36,6 +36,23 @@ docker compose up -d
 
 dblumi will be available at `http://localhost:3000`.
 
+## PostgreSQL catalog (optional)
+
+dblumi keeps its own data in a SQLite file in the volume. To keep it in PostgreSQL instead, set `DATABASE_URL` to a PostgreSQL 16+ database of your own:
+
+```yaml
+    environment:
+      - DATABASE_URL=postgres://dblumi:password@pg.example.com:5432/dblumi
+```
+
+Or start one beside dblumi with the repository's overlay, `POSTGRES_PASSWORD` set in `.env`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+```
+
+The tables are created at startup. An existing SQLite catalog is copied over once with `dblumi-server import-sqlite`; see [environment variables](/self-hosting/environment-variables/#catalog-database).
+
 ## First launch
 
 On first launch, you will be prompted to create an admin account. This account has full access to manage users, groups, and connections.

@@ -1,0 +1,24 @@
+[package]
+name = "dblumi-drv-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dblumi_drv_oracle"
+
+[dependencies]
+dblumi_driver = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+tokio = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+sibyl = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[features]
+# Needs Oracle Instant Client to build and run (sibyl links libclntsh / oci.dll):
+# never enabled by default.
+oracle = ["dep:sibyl", "dep:tokio", "dep:log"]
