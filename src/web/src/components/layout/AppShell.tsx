@@ -131,7 +131,10 @@ import { SaveQueryModal } from '@/components/saved-queries/SaveQueryModal'
 import { CommandPalette } from '@/components/command-palette/CommandPalette'
 import { SavedQueriesPanel } from '@/components/saved-queries/SavedQueriesPanel'
 import { CopilotPanel } from '@/components/copilot/CopilotPanel'
+import { CopilotStar } from '@/components/copilot/CopilotStar'
 import { useCopilotInfo } from '@/api/settings'
+
+const COPILOT_SHORTCUT = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘J' : 'Ctrl J'
 import { CollabChat } from '@/components/editor/CollabChat'
 import { AdminPage } from '@/components/admin/AdminPage'
 import { OverviewPage } from '@/components/overview/OverviewPage'
@@ -878,17 +881,34 @@ function UnifiedTabBar({ onSave, onSaveAs, onToggleCopilot, copilotOpen }: { onS
         {copilotInfo?.enabled && (
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button
-              variant={copilotOpen ? 'default' : 'ghost'}
-              size="sm"
-              onClick={onToggleCopilot}
-              className="gap-1.5 h-6 px-2 text-xs"
-            >
-              <Sparkles className="h-3 w-3" />
-              <span className="hidden sm:inline">{t('copilot.title')}</span>
-            </Button>
+            {copilotOpen ? (
+              // Open: a quiet pressed pill — it says the copilot is there, and closes it.
+              <button
+                type="button"
+                onClick={onToggleCopilot}
+                aria-pressed
+                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-violet-500/10 pl-2.5 pr-1.5 text-xs font-medium text-violet-300 ring-1 ring-inset ring-violet-500/25 transition-colors hover:bg-violet-500/15 [[data-theme=light]_&]:text-violet-700"
+              >
+                <CopilotStar size={14} />
+                <span className="hidden sm:inline">{t('copilot.ask')}</span>
+                <kbd className="hidden rounded-md bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] md:inline">{COPILOT_SHORTCUT}</kbd>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onToggleCopilot}
+                aria-pressed={false}
+                className="group inline-flex h-7 items-center rounded-full bg-gradient-to-r from-violet-500/70 via-fuchsia-400/60 to-primary/70 p-px shadow-[0_6px_20px_-10px_rgba(124,58,237,0.6)] transition-shadow hover:shadow-[0_8px_26px_-8px_rgba(124,58,237,0.7)]"
+              >
+                <span className="inline-flex h-full items-center gap-1.5 rounded-full bg-surface/95 pl-2.5 pr-1.5 text-xs font-medium text-foreground transition-colors group-hover:bg-surface/85">
+                  <CopilotStar size={14} className="transition-transform group-hover:rotate-12" />
+                  <span className="hidden sm:inline">{t('copilot.ask')}</span>
+                  <kbd className="hidden rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground md:inline">{COPILOT_SHORTCUT}</kbd>
+                </span>
+              </button>
+            )}
           </TooltipTrigger>
-          <TooltipContent>{t('copilot.tooltip')}</TooltipContent>
+          <TooltipContent>{copilotOpen ? t('copilot.closeTooltip') : t('copilot.tooltip')} ({COPILOT_SHORTCUT})</TooltipContent>
         </Tooltip>
         )}
       </div>
@@ -1084,14 +1104,30 @@ function UnifiedEditorArea({ onSaveNew, onSaveAs }: { onSaveNew: () => void; onS
     if (chatOpen) setCopilotOpen(false)
   }, [chatOpen])
 
+  const { data: copilotInfo } = useCopilotInfo()
+  const toggleCopilot = useCallback(() => {
+    setCopilotOpen((o) => {
+      if (!o) setChatOpen(false)
+      return !o
+    })
+  }, [setChatOpen])
+
+  // Ctrl/⌘ + J: opens or closes the copilot, wherever the focus is.
+  useEffect(() => {
+    if (!copilotInfo?.enabled) return
+    const handler = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') {
+        e.preventDefault()
+        toggleCopilot()
+      }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [copilotInfo?.enabled, toggleCopilot])
+
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <UnifiedTabBar onSave={handleSave} onSaveAs={onSaveAs} onToggleCopilot={() => {
-        setCopilotOpen((o) => {
-          if (!o) setChatOpen(false)
-          return !o
-        })
-      }} copilotOpen={copilotOpen} />
+      <UnifiedTabBar onSave={handleSave} onSaveAs={onSaveAs} onToggleCopilot={toggleCopilot} copilotOpen={copilotOpen} />
 
       <div className="flex-1 min-h-0 overflow-hidden">
         <ResizablePanelGroup direction="horizontal" autoSaveId={(copilotOpen || chatOpen) ? 'dblumi-h-split' : 'dblumi-h'}>

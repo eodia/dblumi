@@ -309,7 +309,9 @@ export const fr = {
   // ── Copilot ──
   'copilot.title': 'Copilot',
   'copilot.subtitle': 'Claude',
-  'copilot.tooltip': 'Copilot IA · Claude',
+  'copilot.tooltip': 'Ouvrir le copilot',
+  'copilot.closeTooltip': 'Fermer le copilot',
+  'copilot.ask': 'Demander au copilot',
   'copilot.selectConnection': 'Sélectionnez une connexion pour utiliser le copilot',
   'copilot.placeholder': 'Demandez au copilot...',
   'copilot.emptyHint': 'Demandez-moi n\'importe quoi sur votre base de données. Je connais votre schéma.',
