@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -17,6 +17,10 @@ dblumi_docs = { package = "dblumi-docs", path = "crates/docs" }
 dblumi_copilot = { package = "dblumi-copilot", path = "crates/copilot" }
 dblumi_transfer = { package = "dblumi-transfer", path = "crates/transfer" }
 dblumi_dbusers = { package = "dblumi-dbusers", path = "crates/dbusers" }
+dblumi_compare = { package = "dblumi-compare", path = "crates/compare" }
+dblumi_tasks = { package = "dblumi-tasks", path = "crates/tasks" }
+dblumi_api = { package = "dblumi-api", path = "crates/api" }
+dblumi_mcp = { package = "dblumi-mcp", path = "crates/mcp" }
 dblumi_driver = { package = "dblumi-driver", path = "crates/driver" }
 dblumi_drv_postgres = { package = "dblumi-drv-postgres", path = "crates/drv-postgres" }
 dblumi_drv_sqlite = { package = "dblumi-drv-sqlite", path = "crates/drv-sqlite" }
@@ -39,6 +43,7 @@ sqlite = { version = "0.37", features = ["bundled"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
+sqlparser = { version = "0.64", features = ["visitor"] }
 url = "2"
 sha2 = "0.10"
 hmac = "0.12"

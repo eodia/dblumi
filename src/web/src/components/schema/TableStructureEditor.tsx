@@ -1,4 +1,6 @@
-import { useState, useCallback, useMemo, useRef } from 'react'
+import { activeDatabaseOf } from '@/lib/run-statement'
+import { useState, useCallback, useEffect, useMemo } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   DndContext,
   closestCenter,
@@ -8,985 +10,630 @@ import {
   useSensors,
   type DragEndEvent,
 } from '@dnd-kit/core'
-import {
-  SortableContext,
-  verticalListSortingStrategy,
-  useSortable,
-  arrayMove,
-} from '@dnd-kit/sortable'
+import { SortableContext, verticalListSortingStrategy, useSortable, arrayMove } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import {
-  GripVertical,
-  Key,
-  Trash2,
-  Plus,
-  Code2,
-} from 'lucide-react'
+import { GripVertical, Key, Trash2, Plus, Code2, Undo2, ChevronDown, ChevronRight, Loader2, AlertTriangle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Switch } from '@/components/ui/switch'
 import { SlideToConfirm } from '@/components/ui/slide-to-confirm'
 import { ComboboxChips } from '@/components/ui/combobox-chips'
 import { useI18n } from '@/i18n'
 import { cn, uuid } from '@/lib/utils'
 import { readSSE } from '@/api/client'
-import type { SchemaTable } from '@/api/connections'
+import { connectionsApi, schemaQuery, type SchemaTable, type TableStructure } from '@/api/connections'
+import {
+  FK_ACTIONS,
+  INDEX_METHODS,
+  TRIGGER_TOGGLE,
+  columnChanged,
+  draftFromStructure,
+  foreignKeyChanged,
+  generateStructureDdl,
+  indexChanged,
+  normalizeAction,
+  previewDdl,
+  triggerTemplate,
+  type ColumnDraft,
+  type ForeignKeyDraft,
+  type IndexDraft,
+  type StructureDialect,
+  type TableDraft,
+  type TableOptions,
+  type TriggerDraft,
+} from '@/lib/structure-ddl'
+import { Select } from '@/components/ui/select'
+import { Tip } from '@/components/ui/tooltip'
 
-// ── DB-specific type lists ─────────────────────────
-const PG_TYPES = [
-  'integer', 'bigint', 'serial', 'bigserial', 'smallint',
-  'text', 'varchar', 'char',
-  'boolean',
-  'date', 'timestamp', 'timestamptz', 'time',
-  'numeric', 'decimal', 'real', 'double precision',
-  'json', 'jsonb',
-  'uuid', 'bytea', 'inet', 'cidr', 'macaddr', 'xml', 'money',
-  'interval', 'point', 'line', 'polygon', 'array',
-  'tsvector', 'tsquery',
-] as const
+// ── Type suggestions per dialect ───────────────────
+const TYPES: Record<StructureDialect, string[]> = {
+  postgresql: [
+    'integer', 'bigint', 'smallint', 'serial', 'bigserial', 'text', 'varchar(255)', 'char(1)', 'boolean',
+    'date', 'timestamp', 'timestamptz', 'time', 'interval', 'numeric(10,2)', 'real', 'double precision',
+    'json', 'jsonb', 'uuid', 'bytea', 'inet', 'cidr', 'macaddr', 'xml', 'money', 'tsvector', 'text[]',
+  ],
+  mysql: [
+    'int', 'tinyint', 'smallint', 'mediumint', 'bigint', 'decimal(10,2)', 'float', 'double', 'varchar(255)',
+    'char(1)', 'text', 'mediumtext', 'longtext', 'blob', 'longblob', 'date', 'datetime', 'timestamp', 'time',
+    'year', 'boolean', 'json', "enum('a','b')", 'binary(16)', 'varbinary(255)', 'bit(1)',
+  ],
+  mssql: [
+    'int', 'bigint', 'smallint', 'tinyint', 'bit', 'decimal(18,2)', 'numeric(18,2)', 'money', 'float', 'real',
+    'nvarchar(255)', 'nvarchar(max)', 'varchar(255)', 'varchar(max)', 'nchar(10)', 'char(10)', 'date',
+    'datetime2', 'datetime', 'datetimeoffset', 'time', 'uniqueidentifier', 'varbinary(max)', 'xml',
+  ],
+  oracle: [
+    'NUMBER', 'NUMBER(10)', 'NUMBER(10,2)', 'INTEGER', 'FLOAT', 'BINARY_DOUBLE', 'VARCHAR2(255)',
+    'NVARCHAR2(255)', 'CHAR(1)', 'CLOB', 'NCLOB', 'BLOB', 'DATE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'RAW(16)',
+  ],
+  sqlite: ['INTEGER', 'TEXT', 'REAL', 'NUMERIC', 'BLOB', 'BOOLEAN', 'DATE', 'DATETIME', 'VARCHAR(255)'],
+}
 
-const MYSQL_TYPES = [
-  'int', 'tinyint', 'smallint', 'mediumint', 'bigint',
-  'float', 'double', 'decimal',
-  'varchar', 'char', 'text', 'tinytext', 'mediumtext', 'longtext',
-  'blob', 'tinyblob', 'mediumblob', 'longblob',
-  'date', 'datetime', 'timestamp', 'time', 'year',
-  'boolean', 'json',
-  'enum', 'set',
-  'binary', 'varbinary', 'bit',
-] as const
-
-const NUMERIC_TYPES = new Set([
-  'numeric', 'decimal', 'float', 'double', 'real', 'double precision',
-  'money',
-])
+const DEFAULT_TYPE: Record<StructureDialect, string> = {
+  postgresql: 'text', mysql: 'varchar(255)', mssql: 'nvarchar(255)', oracle: 'VARCHAR2(255)', sqlite: 'TEXT',
+}
 
 const MYSQL_ENGINES = ['InnoDB', 'MyISAM', 'MEMORY', 'CSV', 'ARCHIVE', 'BLACKHOLE', 'MERGE', 'FEDERATED', 'NDB']
 
-// Types qui ne peuvent pas avoir de longueur
-const NO_SIZE_TYPES = new Set([
-  // MySQL
-  'tinytext', 'text', 'mediumtext', 'longtext',
-  'tinyblob', 'blob', 'mediumblob', 'longblob',
-  'date', 'boolean', 'json', 'year',
-  // PostgreSQL
-  'text', 'boolean', 'date', 'json', 'jsonb',
-  'uuid', 'bytea', 'inet', 'cidr', 'macaddr', 'xml', 'money',
-  'real', 'double precision', 'tsvector', 'tsquery',
-  'integer', 'bigint', 'smallint', 'serial', 'bigserial',
-  'point', 'line', 'polygon', 'array', 'interval',
-])
+type TabId = 'columns' | 'indexes' | 'foreignKeys' | 'triggers' | 'options'
 
-// Types MySQL qui requièrent obligatoirement une longueur
-const REQUIRES_SIZE_TYPES = new Set(['varchar', 'char', 'varbinary', 'binary', 'bit'])
-
-function typeAllowsSize(dataType: string): boolean {
-  return !NO_SIZE_TYPES.has(dataType.toLowerCase())
+type WithId<T> = T & { id: string }
+type Col = WithId<ColumnDraft>
+type Idx = WithId<IndexDraft>
+type Fk = WithId<ForeignKeyDraft>
+type Trg = WithId<TriggerDraft> & { timing?: string | undefined; events?: string[] | undefined; level?: string | null | undefined }
+type Draft = Omit<TableDraft, 'columns' | 'indexes' | 'foreignKeys' | 'triggers'> & {
+  columns: Col[]
+  indexes: Idx[]
+  foreignKeys: Fk[]
+  triggers: Trg[]
 }
 
-function buildTypeDef(dataType: string, size: string, decimal: string): string {
-  let typeDef = dataType
-  if (!typeAllowsSize(dataType)) return typeDef
-  const effectiveSize = size || (REQUIRES_SIZE_TYPES.has(dataType) ? '255' : '')
-  if (effectiveSize) {
-    typeDef += decimal ? `(${effectiveSize}, ${decimal})` : `(${effectiveSize})`
-  }
-  return typeDef
-}
-
-// ── Tab definitions ────────────────────────────────
-const TABS = ['Colonnes', 'Index', 'Clés étrangères', 'Triggers', 'Options'] as const
-type Tab = typeof TABS[number]
-
-// ── Column state ───────────────────────────────────
-type ColumnState = {
-  id: string
-  originalName: string | null // null = new column
-  name: string
-  dataType: string
-  size: string
-  decimal: string
-  nullable: boolean
-  defaultValue: string
-  primaryKey: boolean
-  originalPrimaryKey: boolean // snapshot at load time, for diff
-  deleted: boolean
-  modified: boolean
-}
-
-// ── Options state ──────────────────────────────────
-type PgOptions = { tablespace: string; fillFactor: string; comment: string }
-type MysqlOptions = { engine: string; charset: string; collation: string; autoIncrement: string; comment: string }
-
-// ── Props ──────────────────────────────────────────
 type Props = {
   table: SchemaTable | null
   connectionId: string
-  driver: 'postgresql' | 'mysql'
+  /** Database the table lives in; defaults to the one browsed on the connection. */
+  database?: string | null | undefined
+  driver: StructureDialect
   onClose: () => void
 }
 
-// ── Helpers ────────────────────────────────────────
-let _colId = 0
-function nextColId() {
-  return `col_${++_colId}_${Date.now()}`
+const inputCls = 'h-7 text-xs font-mono'
+const selectCls = 'h-7 rounded-md border border-input bg-background px-1.5 text-xs focus:outline-none focus:ring-1 focus:ring-ring'
+const rowState = (isNew: boolean, deleted: boolean, modified: boolean) =>
+  deleted ? 'border-l-red-500 opacity-50' : isNew ? 'border-l-green-500' : modified ? 'border-l-orange-400' : 'border-l-transparent'
+
+/** `schema.table` of the explorer → the bare name and its schema. */
+function splitTableName(t: SchemaTable): { schema: string | null; name: string } {
+  if (t.schema && t.name.startsWith(`${t.schema}.`)) return { schema: t.schema, name: t.name.slice(t.schema.length + 1) }
+  return { schema: t.schema ?? null, name: t.name }
 }
 
-function parseTypeAndSize(raw: string): { type: string; size: string; decimal: string } {
-  const match = raw.match(/^([^(]+)(?:\((\d+)(?:,\s*(\d+))?\))?$/)
-  if (!match) return { type: raw, size: '', decimal: '' }
-  return { type: match[1]!.trim(), size: match[2] ?? '', decimal: match[3] ?? '' }
+function withIds(d: TableDraft, s?: TableStructure): Draft {
+  return {
+    ...d,
+    columns: d.columns.map((c) => ({ ...c, id: uuid() })),
+    indexes: d.indexes.map((i) => ({ ...i, id: uuid() })),
+    foreignKeys: d.foreignKeys.map((f) => ({ ...f, id: uuid() })),
+    triggers: d.triggers.map((tr) => {
+      const meta = s?.triggers.find((x) => x.name === tr.originalName)
+      return { ...tr, id: uuid(), timing: meta?.timing, events: meta?.events, level: meta?.level }
+    }),
+  }
 }
 
-function buildInitialColumns(table: SchemaTable | null): ColumnState[] {
-  if (!table) return []
-  return table.columns.map((c) => {
-    const parsed = parseTypeAndSize(c.dataType)
-    return {
-      id: nextColId(),
-      originalName: c.name,
-      name: c.name,
-      dataType: parsed.type,
-      size: parsed.size,
-      decimal: parsed.decimal,
-      nullable: c.nullable,
-      defaultValue: '',
-      primaryKey: c.primaryKey,
-      originalPrimaryKey: c.primaryKey,
-      deleted: false,
-      modified: false,
-    }
+/** Without the structure route: what the schema listing knows. */
+function draftFromSchemaTable(d: StructureDialect, table: SchemaTable | null): TableDraft {
+  const { schema, name } = table?.name ? splitTableName(table) : { schema: null, name: '' }
+  const existing = !!table?.name
+  const columns: ColumnDraft[] = (table?.columns ?? []).map((c) => {
+    const spec = { name: c.name, dataType: c.dataType, nullable: c.nullable, defaultValue: '', identity: false, comment: '' }
+    return { ...spec, originalName: c.name, primaryKey: c.primaryKey, deleted: false, original: { ...spec, primaryKey: c.primaryKey } }
   })
+  return {
+    originalName: existing ? name : null,
+    name,
+    schema: d === 'mysql' || d === 'sqlite' ? null : schema,
+    comment: table?.comment ?? '',
+    originalComment: table?.comment ?? '',
+    primaryKeyName: null,
+    columns,
+    indexes: [],
+    foreignKeys: [],
+    triggers: [],
+    options: {},
+    originalOrder: columns.map((c) => c.name),
+  }
 }
 
-function quoteIdent(name: string) {
-  return `"${name.replace(/"/g, '""')}"`
-}
+// ── Columns ────────────────────────────────────────
 
-function backtickIdent(name: string) {
-  return `\`${name.replace(/`/g, '``')}\``
-}
-
-// ── Sortable column row ────────────────────────────
-function SortableColumnRow({
-  col,
-  driver,
-  onUpdate,
-  onDelete,
-}: {
-  col: ColumnState
-  driver: 'postgresql' | 'mysql'
-  onUpdate: (id: string, patch: Partial<ColumnState>) => void
+function ColumnRow({ col, driver, sortable, onUpdate, onDelete }: {
+  col: Col
+  driver: StructureDialect
+  sortable: boolean
+  onUpdate: (id: string, patch: Partial<ColumnDraft>) => void
   onDelete: (id: string) => void
 }) {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: col.id })
-
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-    zIndex: isDragging ? 50 : undefined,
-  }
-
-  const types = driver === 'postgresql' ? PG_TYPES : MYSQL_TYPES
+  const { t } = useI18n()
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: col.id, disabled: !sortable })
+  const style = { transform: CSS.Transform.toString(transform), transition }
   const isNew = col.originalName === null
-  const showDecimal = NUMERIC_TYPES.has(col.dataType.toLowerCase())
-  const sizeAllowed = typeAllowsSize(col.dataType)
-
-  const borderColor = col.deleted
-    ? 'border-l-red-500'
-    : isNew
-      ? 'border-l-green-500'
-      : col.modified
-        ? 'border-l-orange-400'
-        : 'border-l-transparent'
-
+  const modified = !isNew && columnChanged(col)
   return (
     <div
       ref={setNodeRef}
       style={style}
-      className={cn(
-        'flex items-center gap-1.5 px-2 h-8 border-b border-border-subtle border-l-2',
-        borderColor,
-        col.deleted && 'opacity-40 line-through',
-        isDragging && 'bg-surface-overlay shadow-lg',
-      )}
+      className={cn('flex items-center gap-1.5 px-2 py-1 border-b border-border-subtle border-l-2', rowState(isNew, col.deleted, modified), isDragging && 'z-10 bg-surface-raised shadow')}
     >
-      {/* Drag handle */}
-      <button
+      <Tip label={t('structure.dragHint')}><button aria-label={t('structure.dragHint')}
         type="button"
-        className="cursor-grab text-text-muted hover:text-foreground flex-shrink-0"
+        className={cn('w-4 text-text-muted', sortable ? 'cursor-grab' : 'invisible')}
         {...attributes}
         {...listeners}
       >
         <GripVertical className="h-3.5 w-3.5" />
-      </button>
-
-      {/* Name */}
+      </button></Tip>
+      <Input value={col.name} disabled={col.deleted} onChange={(e) => onUpdate(col.id, { name: e.target.value })} className={cn(inputCls, 'flex-1 min-w-[90px]')} placeholder="column" />
       <Input
-        value={col.name}
-        onChange={(e) => onUpdate(col.id, { name: e.target.value, modified: true })}
-        disabled={col.deleted}
-        className="h-7 font-mono text-xs flex-1 min-w-[100px]"
-      />
-
-      {/* Type */}
-      <select
         value={col.dataType}
-        onChange={(e) => {
-          const newType = e.target.value
-          const patch: Parameters<typeof onUpdate>[1] = { dataType: newType, modified: true }
-          if (!typeAllowsSize(newType)) patch.size = ''
-          onUpdate(col.id, patch)
-        }}
         disabled={col.deleted}
-        className="h-7 rounded-md border border-border bg-background px-2 text-xs font-mono min-w-[120px] focus:outline-none focus:ring-1 focus:ring-ring"
-      >
-        <option value="">--</option>
-        {types.map((t) => (
-          <option key={t} value={t}>{t}</option>
-        ))}
-      </select>
-
-      {/* Size */}
-      <Input
-        type="number"
-        value={col.size}
-        onChange={(e) => onUpdate(col.id, { size: e.target.value, modified: true })}
-        disabled={col.deleted || !sizeAllowed}
-        placeholder={sizeAllowed ? 'size' : '—'}
-        className="h-7 w-16 text-xs font-mono"
+        list={`types-${driver}`}
+        onChange={(e) => onUpdate(col.id, { dataType: e.target.value })}
+        className={cn(inputCls, 'w-36')}
       />
-
-      {/* Decimal (only for numeric types) */}
-      {showDecimal && (
-        <Input
-          type="number"
-          value={col.decimal}
-          onChange={(e) => onUpdate(col.id, { decimal: e.target.value, modified: true })}
-          disabled={col.deleted}
-          placeholder="dec"
-          className="h-7 w-16 text-xs font-mono"
-        />
+      <div className="w-10 flex justify-center">
+        <Checkbox checked={col.nullable} disabled={col.deleted} onCheckedChange={(v) => onUpdate(col.id, { nullable: v === true })} />
+      </div>
+      <Input value={col.defaultValue} disabled={col.deleted || col.identity} onChange={(e) => onUpdate(col.id, { defaultValue: e.target.value })} className={cn(inputCls, 'w-28')} placeholder="NULL" />
+      <Tip label={t('structure.identity')}><div className="w-8 flex justify-center">
+        <Checkbox checked={col.identity} disabled={col.deleted} onCheckedChange={(v) => onUpdate(col.id, { identity: v === true, ...(v === true ? { defaultValue: '' } : {}) })} />
+      </div></Tip>
+      <div className="w-8 flex justify-center">
+        <Checkbox checked={col.primaryKey} disabled={col.deleted} onCheckedChange={(v) => onUpdate(col.id, { primaryKey: v === true, ...(v === true ? { nullable: false } : {}) })} />
+      </div>
+      {driver !== 'sqlite' && (
+        <Input value={col.comment} disabled={col.deleted} onChange={(e) => onUpdate(col.id, { comment: e.target.value })} className={cn(inputCls, 'w-28 font-sans')} placeholder="…" />
       )}
-
-      {/* Nullable */}
-      <div className="flex items-center justify-center w-8 flex-shrink-0">
-        <Checkbox
-          checked={col.nullable}
-          onCheckedChange={(v) => onUpdate(col.id, { nullable: !!v, modified: true })}
-          disabled={col.deleted}
-        />
-      </div>
-
-      {/* Default */}
-      <Input
-        value={col.defaultValue}
-        onChange={(e) => onUpdate(col.id, { defaultValue: e.target.value, modified: true })}
-        disabled={col.deleted}
-        placeholder="default"
-        className="h-7 text-xs w-24"
-      />
-
-      {/* PK toggle */}
-      <button
-        type="button"
-        disabled={col.deleted}
-        onClick={() => onUpdate(col.id, { primaryKey: !col.primaryKey, modified: true })}
-        title={col.primaryKey ? 'Retirer la clé primaire' : 'Définir comme clé primaire'}
-        className={cn(
-          'flex items-center justify-center w-6 h-6 flex-shrink-0 rounded transition-colors',
-          col.primaryKey
-            ? 'text-yellow-500 hover:text-yellow-400'
-            : 'text-text-muted opacity-30 hover:opacity-70 hover:text-yellow-500',
-          col.deleted && 'cursor-not-allowed pointer-events-none',
-        )}
-      >
-        <Key className="h-3.5 w-3.5" />
-      </button>
-
-      {/* Delete */}
-      <Button
-        variant="ghost"
-        size="sm"
-        className="h-7 w-7 p-0 text-destructive hover:text-destructive flex-shrink-0"
-        onClick={() => {
-          if (col.originalName === null) {
-            // New column: remove entirely
-            onDelete(col.id)
-          } else {
-            onUpdate(col.id, { deleted: !col.deleted })
-          }
-        }}
-      >
-        <Trash2 className="h-3.5 w-3.5" />
-      </Button>
+      <Tip label={col.deleted ? t('structure.restore') : t('table.deleteColumn')}><Button aria-label={col.deleted ? t('structure.restore') : t('table.deleteColumn')} variant="ghost" size="icon" className="h-7 w-7 text-text-muted" onClick={() => onDelete(col.id)}>
+        {col.deleted ? <Undo2 className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+      </Button></Tip>
     </div>
   )
 }
 
-// ── Main component ─────────────────────────────────
-// ── Index Editor ─────────────────────────────────
-type IndexDef = { id: string; originalName: string | null; name: string; columns: string[]; unique: boolean; deleted: boolean }
+// ── Indexes ────────────────────────────────────────
 
-function IndexRow({ idx, availableColumns, onUpdate, onDelete }: {
-  idx: IndexDef
-  availableColumns: Array<{ name: string }>
-  onUpdate: (id: string, patch: Partial<IndexDef>) => void
+function IndexRow({ idx, driver, columns, onUpdate, onDelete }: {
+  idx: Idx
+  driver: StructureDialect
+  columns: string[]
+  onUpdate: (id: string, patch: Partial<IndexDraft>) => void
   onDelete: (id: string) => void
 }) {
-  const isNew = idx.originalName === null
-  const borderColor = idx.deleted ? 'border-l-red-500' : isNew ? 'border-l-green-500' : 'border-l-transparent'
-  const colOptions = availableColumns.map((c) => ({ id: c.name, label: c.name }))
-
-  return (
-    <div className={cn(
-      'flex items-center gap-1.5 px-2 h-9 border-b border-border-subtle border-l-2',
-      borderColor,
-      idx.deleted && 'opacity-40 line-through',
-    )}>
-      <Input
-        value={idx.name}
-        onChange={(e) => onUpdate(idx.id, { name: e.target.value })}
-        disabled={idx.deleted}
-        placeholder="index_name"
-        className="h-7 font-mono text-xs w-40 flex-shrink-0"
-      />
-      <div className="flex items-center justify-center w-14 flex-shrink-0">
-        <Checkbox
-          checked={idx.unique}
-          onCheckedChange={(v) => onUpdate(idx.id, { unique: !!v })}
-          disabled={idx.deleted}
-        />
-      </div>
-      <div className="flex-1 min-w-0">
-        <ComboboxChips
-          options={colOptions}
-          selected={idx.columns}
-          onChange={(cols) => onUpdate(idx.id, { columns: cols })}
-          disabled={idx.deleted}
-          placeholder="Colonnes..."
-        />
-      </div>
-      <Button
-        variant="ghost"
-        size="sm"
-        className="h-7 w-7 p-0 text-destructive hover:text-destructive flex-shrink-0"
-        onClick={() => isNew ? onDelete(idx.id) : onUpdate(idx.id, { deleted: !idx.deleted })}
-      >
-        <Trash2 className="h-3.5 w-3.5" />
-      </Button>
-    </div>
-  )
-}
-
-function IndexEditor({ columns, indexes, onIndexesChange }: {
-  columns: Array<{ name: string }>
-  indexes: IndexDef[]
-  onIndexesChange: (indexes: IndexDef[]) => void
-}) {
-  const addIndex = () => {
-    onIndexesChange([...indexes, { id: uuid(), originalName: null, name: '', columns: [], unique: false, deleted: false }])
-  }
-
-  const updateIndex = (id: string, patch: Partial<IndexDef>) => {
-    onIndexesChange(indexes.map((idx) => idx.id === id ? { ...idx, ...patch } : idx))
-  }
-
-  const deleteIndex = (id: string) => {
-    onIndexesChange(indexes.filter((idx) => idx.id !== id))
-  }
-
-  return (
-    <div className="flex flex-col">
-      {/* Header */}
-      <div className="flex items-center gap-1.5 px-2 h-7 border-b border-border-subtle bg-surface-raised/50 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-        <div className="w-40 flex-shrink-0">Nom</div>
-        <div className="w-14 text-center flex-shrink-0">Unique</div>
-        <div className="flex-1">Colonnes</div>
-        <div className="w-7" />
-      </div>
-
-      {indexes.map((idx) => (
-        <IndexRow key={idx.id} idx={idx} availableColumns={columns} onUpdate={updateIndex} onDelete={deleteIndex} />
-      ))}
-
-      <div className="px-2 py-2">
-        <Button variant="ghost" size="sm" className="h-7 text-xs gap-1 text-text-muted hover:text-foreground" onClick={addIndex}>
-          <Plus className="h-3.5 w-3.5" />
-          Ajouter un index
-        </Button>
-      </div>
-    </div>
-  )
-}
-
-// ── Foreign Key Editor ────────────────────────────
-const FK_ACTIONS = ['NO ACTION', 'RESTRICT', 'CASCADE', 'SET NULL', 'SET DEFAULT'] as const
-
-type ForeignKeyDef = {
-  id: string
-  originalName: string | null
-  name: string
-  fields: string[]
-  referencedDatabase: string
-  referencedTable: string
-  referencedFields: string[]
-  onDelete: string
-  onUpdate: string
-  deleted: boolean
-}
-
-function ForeignKeyRow({ fk, availableColumns, onUpdate, onDelete }: {
-  fk: ForeignKeyDef
-  availableColumns: Array<{ name: string }>
-  onUpdate: (id: string, patch: Partial<ForeignKeyDef>) => void
-  onDelete: (id: string) => void
-}) {
-  const isNew = fk.originalName === null
-  const borderColor = fk.deleted ? 'border-l-red-500' : isNew ? 'border-l-green-500' : 'border-l-transparent'
-  const colOptions = availableColumns.map((c) => ({ id: c.name, label: c.name }))
-  const selectCls = 'h-7 rounded-md border border-input bg-background px-2 text-xs focus:outline-none focus:ring-1 focus:ring-ring'
-
-  return (
-    <div className={cn(
-      'flex flex-col gap-1.5 px-2 py-1.5 border-b border-border-subtle border-l-2',
-      borderColor,
-      fk.deleted && 'opacity-40',
-    )}>
-      {/* Row 1: nom, fields locaux → table ref, fields ref */}
-      <div className="flex items-center gap-1.5">
-        <Input
-          value={fk.name}
-          onChange={(e) => onUpdate(fk.id, { name: e.target.value })}
-          disabled={fk.deleted}
-          placeholder="fk_name"
-          className="h-7 font-mono text-xs w-36 flex-shrink-0"
-        />
-        <div className="w-36 flex-shrink-0">
-          <ComboboxChips
-            options={colOptions}
-            selected={fk.fields}
-            onChange={(v) => onUpdate(fk.id, { fields: v })}
-            disabled={fk.deleted}
-            placeholder="Colonnes..."
-          />
-        </div>
-        <span className="text-text-muted text-xs flex-shrink-0">→</span>
-        <Input
-          value={fk.referencedTable}
-          onChange={(e) => onUpdate(fk.id, { referencedTable: e.target.value })}
-          disabled={fk.deleted}
-          placeholder="table_ref"
-          className="h-7 font-mono text-xs w-36 flex-shrink-0"
-        />
-        <div className="flex-1 min-w-0">
-          <ComboboxChips
-            options={[]}
-            selected={fk.referencedFields}
-            onChange={(v) => onUpdate(fk.id, { referencedFields: v })}
-            disabled={fk.deleted}
-            placeholder="Colonnes ref..."
-          />
-        </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-7 w-7 p-0 text-destructive hover:text-destructive flex-shrink-0"
-          onClick={() => isNew ? onDelete(fk.id) : onUpdate(fk.id, { deleted: !fk.deleted })}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-        </Button>
-      </div>
-      {/* Row 2: db ref, on delete, on update */}
-      <div className="flex items-center gap-1.5 pl-1">
-        <Input
-          value={fk.referencedDatabase}
-          onChange={(e) => onUpdate(fk.id, { referencedDatabase: e.target.value })}
-          disabled={fk.deleted}
-          placeholder="base (optionnel)"
-          className="h-6 text-xs w-36 flex-shrink-0"
-        />
-        <span className="text-[10px] text-text-muted flex-shrink-0">ON DELETE</span>
-        <select
-          value={fk.onDelete}
-          onChange={(e) => onUpdate(fk.id, { onDelete: e.target.value })}
-          disabled={fk.deleted}
-          className={cn(selectCls, 'w-28 flex-shrink-0')}
-        >
-          {FK_ACTIONS.map((a) => <option key={a} value={a}>{a}</option>)}
-        </select>
-        <span className="text-[10px] text-text-muted flex-shrink-0">ON UPDATE</span>
-        <select
-          value={fk.onUpdate}
-          onChange={(e) => onUpdate(fk.id, { onUpdate: e.target.value })}
-          disabled={fk.deleted}
-          className={cn(selectCls, 'w-28 flex-shrink-0')}
-        >
-          {FK_ACTIONS.map((a) => <option key={a} value={a}>{a}</option>)}
-        </select>
-      </div>
-    </div>
-  )
-}
-
-function ForeignKeyEditor({ columns, foreignKeys, onForeignKeysChange }: {
-  columns: Array<{ name: string }>
-  foreignKeys: ForeignKeyDef[]
-  onForeignKeysChange: (fks: ForeignKeyDef[]) => void
-}) {
-  const addFK = () => {
-    onForeignKeysChange([...foreignKeys, {
-      id: uuid(), originalName: null, name: '', fields: [],
-      referencedDatabase: '', referencedTable: '', referencedFields: [],
-      onDelete: 'NO ACTION', onUpdate: 'NO ACTION', deleted: false,
-    }])
-  }
-
-  const updateFK = (id: string, patch: Partial<ForeignKeyDef>) => {
-    onForeignKeysChange(foreignKeys.map((fk) => fk.id === id ? { ...fk, ...patch } : fk))
-  }
-
-  const deleteFK = (id: string) => {
-    onForeignKeysChange(foreignKeys.filter((fk) => fk.id !== id))
-  }
-
-  return (
-    <div className="flex flex-col">
-      {/* Header */}
-      <div className="flex items-center gap-1.5 px-2 h-7 border-b border-border-subtle bg-surface-raised/50 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-        <div className="w-36 flex-shrink-0">Nom</div>
-        <div className="w-36 flex-shrink-0">Fields</div>
-        <div className="w-4 flex-shrink-0" />
-        <div className="w-36 flex-shrink-0">Referenced Table</div>
-        <div className="flex-1">Referenced Fields</div>
-        <div className="w-7" />
-      </div>
-
-      {foreignKeys.map((fk) => (
-        <ForeignKeyRow key={fk.id} fk={fk} availableColumns={columns} onUpdate={updateFK} onDelete={deleteFK} />
-      ))}
-
-      <div className="px-2 py-2">
-        <Button variant="ghost" size="sm" className="h-7 text-xs gap-1 text-text-muted hover:text-foreground" onClick={addFK}>
-          <Plus className="h-3.5 w-3.5" />
-          Ajouter une clé étrangère
-        </Button>
-      </div>
-    </div>
-  )
-}
-
-export function TableStructureEditor({ table, connectionId, driver, onClose }: Props) {
   const { t } = useI18n()
-
-  // ── Table name & comment ─────────────────────────
-  const [tableName, setTableName] = useState(table?.name ?? '')
-  const [tableComment, setTableComment] = useState(table?.comment ?? '')
-  const originalName = useRef(table?.name ?? '')
-  const originalComment = useRef(table?.comment ?? '')
-
-  // ── Tabs ─────────────────────────────────────────
-  const [activeTab, setActiveTab] = useState<Tab>('Colonnes')
-
-  // ── Columns ──────────────────────────────────────
-  const [columns, setColumns] = useState<ColumnState[]>(() => buildInitialColumns(table))
-
-  // ── Indexes ──────────────────────────────────────
-  const [indexes, setIndexes] = useState<IndexDef[]>(() =>
-    (table?.indexes ?? []).map((idx) => ({
-      id: uuid(),
-      originalName: idx.name,
-      name: idx.name,
-      columns: idx.columns,
-      unique: idx.unique,
-      deleted: false,
-    }))
+  const isNew = idx.originalName === null
+  const modified = !isNew && indexChanged(idx)
+  const locked = idx.deleted || !!idx.expression
+  const options = useMemo(() => [...new Set([...columns, ...idx.columns])].map((c) => ({ id: c, label: c })), [columns, idx.columns])
+  const methods = INDEX_METHODS[driver]
+  return (
+    <div className={cn('flex flex-col gap-1.5 px-3 py-2 border-b border-border-subtle border-l-2', rowState(isNew, idx.deleted, modified))}>
+      <div className="flex items-center gap-2">
+        <Input value={idx.name} disabled={locked} onChange={(e) => onUpdate(idx.id, { name: e.target.value })} className={cn(inputCls, 'w-48')} placeholder={t('structure.name')} />
+        <div className="flex-1 min-w-0">
+          {idx.expression ? (
+            <code className="text-xs text-text-muted break-all">{idx.columns.join(', ')}</code>
+          ) : (
+            <ComboboxChips options={options} selected={idx.columns} onChange={(v) => onUpdate(idx.id, { columns: v })} placeholder={t('structure.indexColumns')} disabled={locked} />
+          )}
+        </div>
+        <Tip label={idx.deleted ? t('structure.restore') : t('structure.remove')}><Button aria-label={idx.deleted ? t('structure.restore') : t('structure.remove')} variant="ghost" size="icon" className="h-7 w-7 text-text-muted" onClick={() => onDelete(idx.id)}>
+          {idx.deleted ? <Undo2 className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+        </Button></Tip>
+      </div>
+      <div className="flex flex-wrap items-center gap-3 text-xs text-text-muted">
+        <label className="flex items-center gap-1.5">
+          <Checkbox checked={idx.unique} disabled={locked} onCheckedChange={(v) => onUpdate(idx.id, { unique: v === true })} />
+          {t('structure.unique')}
+        </label>
+        {methods.length > 0 && (
+          <label className="flex items-center gap-1.5">
+            {t('structure.method')}
+            <Select className={selectCls} value={idx.method || methods[0] || ''} disabled={locked} onValueChange={(v) => onUpdate(idx.id, { method: v === methods[0] && !idx.original?.method ? '' : v })}>
+              {[...new Set([...methods, ...(idx.method ? [idx.method] : [])])].map((m) => <option key={m} value={m}>{m}</option>)}
+            </Select>
+          </label>
+        )}
+        {driver === 'postgresql' && (
+          <label className="flex items-center gap-1.5">
+            <Checkbox checked={!!idx.concurrently} onCheckedChange={(v) => onUpdate(idx.id, { concurrently: v === true })} />
+            {t('structure.concurrently')}
+          </label>
+        )}
+        {idx.constraint && <span className="rounded bg-surface-raised px-1.5 py-0.5 text-[10px] uppercase">{t('structure.constraint')}</span>}
+        {idx.expression && <span className="text-[11px]">{t('structure.expression')}</span>}
+      </div>
+      {(driver === 'postgresql' || driver === 'mssql' || driver === 'sqlite') && !idx.expression && (
+        <div className="flex items-center gap-2">
+          <Input value={idx.where} disabled={locked} onChange={(e) => onUpdate(idx.id, { where: e.target.value })} className={cn(inputCls, 'flex-1')} placeholder={t('structure.where')} />
+          {driver !== 'sqlite' && (
+            <div className="flex-1 min-w-0">
+              <ComboboxChips options={options} selected={idx.include} onChange={(v) => onUpdate(idx.id, { include: v })} placeholder={t('structure.include')} disabled={locked} />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   )
+}
 
-  // ── Foreign Keys ─────────────────────────────────
-  const [foreignKeys, setForeignKeys] = useState<ForeignKeyDef[]>(() =>
-    (table?.foreignKeys ?? []).map((fk) => ({
-      id: uuid(),
-      originalName: fk.name,
-      name: fk.name,
-      fields: fk.fields,
-      referencedDatabase: fk.referencedDatabase,
-      referencedTable: fk.referencedTable,
-      referencedFields: fk.referencedFields,
-      onDelete: fk.onDelete,
-      onUpdate: fk.onUpdate,
-      deleted: false,
-    }))
+// ── Foreign keys ───────────────────────────────────
+
+type TableEntry = { key: string; schema: string | null; name: string; columns: string[] }
+
+function ForeignKeyRow({ fk, driver, columns, tables, ownSchema, onUpdate, onDelete }: {
+  fk: Fk
+  driver: StructureDialect
+  columns: string[]
+  tables: TableEntry[]
+  ownSchema: string | null
+  onUpdate: (id: string, patch: Partial<ForeignKeyDraft>) => void
+  onDelete: (id: string) => void
+}) {
+  const { t } = useI18n()
+  const isNew = fk.originalName === null
+  const modified = !isNew && foreignKeyChanged(fk)
+  const current = tables.find((e) => e.name === fk.referencedTable && (fk.referencedSchema ? e.schema === fk.referencedSchema : (e.schema ?? null) === ownSchema))
+    ?? tables.find((e) => e.name === fk.referencedTable && !fk.referencedSchema)
+  const value = current?.key ?? (fk.referencedTable ? `?${fk.referencedTable}` : '')
+  const colOptions = useMemo(() => [...new Set([...columns, ...fk.columns])].map((c) => ({ id: c, label: c })), [columns, fk.columns])
+  const refOptions = useMemo(() => [...new Set([...(current?.columns ?? []), ...fk.referencedColumns])].map((c) => ({ id: c, label: c })), [current, fk.referencedColumns])
+  const actions = FK_ACTIONS[driver]
+  const pickAction = (v: string) => [...new Set([...actions, normalizeAction(v)])]
+  return (
+    <div className={cn('flex flex-col gap-1.5 px-3 py-2 border-b border-border-subtle border-l-2', rowState(isNew, fk.deleted, modified))}>
+      <div className="flex items-center gap-2">
+        <Input value={fk.name} disabled={fk.deleted} onChange={(e) => onUpdate(fk.id, { name: e.target.value })} className={cn(inputCls, 'w-48')} placeholder={t('structure.name')} />
+        <div className="flex-1 min-w-0">
+          <ComboboxChips options={colOptions} selected={fk.columns} onChange={(v) => onUpdate(fk.id, { columns: v })} placeholder={t('structure.indexColumns')} disabled={fk.deleted} />
+        </div>
+        <Tip label={fk.deleted ? t('structure.restore') : t('structure.remove')}><Button aria-label={fk.deleted ? t('structure.restore') : t('structure.remove')} variant="ghost" size="icon" className="h-7 w-7 text-text-muted" onClick={() => onDelete(fk.id)}>
+          {fk.deleted ? <Undo2 className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+        </Button></Tip>
+      </div>
+      <div className="flex items-center gap-2">
+        <span className="text-xs text-text-muted w-4 text-center">→</span>
+        <Select
+          className={cn(selectCls, 'w-44 font-mono')}
+          value={value}
+          disabled={fk.deleted}
+          title={t('structure.referencedTable')}
+          onValueChange={(v) => {
+            const entry = tables.find((x) => x.key === v)
+            if (!entry) return
+            const referencedSchema = entry.schema && entry.schema !== ownSchema ? entry.schema : ''
+            onUpdate(fk.id, { referencedSchema, referencedTable: entry.name, referencedColumns: [] })
+          }}
+        >
+          <option value="" disabled>{t('structure.pickTable')}</option>
+          {value.startsWith('?') && <option value={value}>{fk.referencedSchema ? `${fk.referencedSchema}.` : ''}{fk.referencedTable}</option>}
+          {tables.map((e) => <option key={e.key} value={e.key}>{e.key}</option>)}
+        </Select>
+        <div className="flex-1 min-w-0">
+          <ComboboxChips options={refOptions} selected={fk.referencedColumns} onChange={(v) => onUpdate(fk.id, { referencedColumns: v })} placeholder={t('structure.referencedColumns')} disabled={fk.deleted} />
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-3 pl-6 text-xs text-text-muted">
+        <label className="flex items-center gap-1.5">
+          {t('structure.onDelete')}
+          <Select className={selectCls} value={normalizeAction(fk.onDelete)} disabled={fk.deleted} onValueChange={(v) => onUpdate(fk.id, { onDelete: v })}>
+            {pickAction(fk.onDelete).map((a) => <option key={a} value={a}>{a}</option>)}
+          </Select>
+        </label>
+        {driver !== 'oracle' && (
+          <label className="flex items-center gap-1.5">
+            {t('structure.onUpdate')}
+            <Select className={selectCls} value={normalizeAction(fk.onUpdate)} disabled={fk.deleted} onValueChange={(v) => onUpdate(fk.id, { onUpdate: v })}>
+              {pickAction(fk.onUpdate).map((a) => <option key={a} value={a}>{a}</option>)}
+            </Select>
+          </label>
+        )}
+      </div>
+    </div>
   )
+}
 
-  // ── Options ──────────────────────────────────────
-  const [pgOptions, setPgOptions] = useState<PgOptions>({ tablespace: '', fillFactor: '', comment: '' })
-  const [mysqlOptions, setMysqlOptions] = useState<MysqlOptions>({
-    engine: 'InnoDB', charset: '', collation: '', autoIncrement: '', comment: '',
+// ── Triggers ───────────────────────────────────────
+
+function TriggerRow({ trg, driver, onUpdate, onDelete, onResetTemplate }: {
+  trg: Trg
+  driver: StructureDialect
+  onUpdate: (id: string, patch: Partial<Trg>) => void
+  onDelete: (id: string) => void
+  onResetTemplate: (id: string) => void
+}) {
+  const { t } = useI18n()
+  const isNew = trg.originalName === null
+  const [open, setOpen] = useState(isNew)
+  const modified = !isNew && (trg.sql.trim() !== trg.originalSql.trim() || trg.enabled !== trg.originalEnabled)
+  return (
+    <div className={cn('flex flex-col border-b border-border-subtle border-l-2', rowState(isNew, trg.deleted, modified))}>
+      <div className="flex items-center gap-2 px-3 py-1.5">
+        <Tip label={t('structure.definition')}><button aria-label={t('structure.definition')} type="button" className="text-text-muted" onClick={() => setOpen((v) => !v)}>
+          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+        </button></Tip>
+        {isNew ? (
+          <Input value={trg.name} onChange={(e) => onUpdate(trg.id, { name: e.target.value })} className={cn(inputCls, 'w-48')} placeholder={t('structure.name')} />
+        ) : (
+          <Tip label={trg.name}><span className="font-mono text-xs w-48 truncate">{trg.name}</span></Tip>
+        )}
+        <span className="flex-1 truncate text-xs text-text-muted">
+          {trg.timing ? `${trg.timing} ${(trg.events ?? []).join(' OR ')}${trg.level ? ` · ${trg.level}` : ''}` : ''}
+        </span>
+        {TRIGGER_TOGGLE[driver] ? (
+          <label className="flex items-center gap-1.5 text-xs text-text-muted">
+            <Switch className="scale-75" checked={trg.enabled} disabled={trg.deleted} onCheckedChange={(v) => onUpdate(trg.id, { enabled: v })} />
+            {trg.enabled ? t('structure.enabled') : t('structure.disabled')}
+          </label>
+        ) : null}
+        <Tip label={trg.deleted ? t('structure.restore') : t('structure.remove')}><Button aria-label={trg.deleted ? t('structure.restore') : t('structure.remove')} variant="ghost" size="icon" className="h-7 w-7 text-text-muted" onClick={() => onDelete(trg.id)}>
+          {trg.deleted ? <Undo2 className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+        </Button></Tip>
+      </div>
+      {open && (
+        <div className="flex flex-col gap-1.5 px-3 pb-2 pl-9">
+          <textarea
+            value={trg.sql}
+            disabled={trg.deleted}
+            onChange={(e) => onUpdate(trg.id, { sql: e.target.value })}
+            spellCheck={false}
+            rows={Math.min(18, Math.max(6, trg.sql.split('\n').length + 1))}
+            className="w-full rounded-md border border-input bg-background px-2 py-1.5 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-ring"
+          />
+          <div className="flex items-center justify-between gap-2 text-[11px] text-text-muted">
+            <span>{driver === 'postgresql' ? `${t('structure.triggerHint')} ${t('structure.triggerFunctionHint')}` : t('structure.triggerHint')}</span>
+            {isNew && (
+              <Button variant="ghost" size="sm" className="h-6 text-[11px]" onClick={() => onResetTemplate(trg.id)}>
+                {t('structure.resetTemplate')}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ── Editor ─────────────────────────────────────────
+
+export function TableStructureEditor({ table, connectionId, database: databaseProp, driver, onClose }: Props) {
+  const database = databaseProp !== undefined ? databaseProp : activeDatabaseOf(connectionId)
+  const { t } = useI18n()
+  const qc = useQueryClient()
+  const existing = !!table?.name
+  const target = useMemo(() => (table?.name ? splitTableName(table) : null), [table])
+
+  const structureQuery = useQuery({
+    queryKey: ['table-structure', connectionId, database ?? '', target?.schema ?? '', target?.name ?? ''],
+    queryFn: () => connectionsApi.tableStructure(connectionId, target!.name, { database, schema: target!.schema }),
+    enabled: !!target,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
   })
+  const schema = useQuery(schemaQuery(connectionId, database))
 
-  // ── Column helpers ───────────────────────────────
-  const updateColumn = useCallback((id: string, patch: Partial<ColumnState>) => {
-    setColumns((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)))
+  const [draft, setDraft] = useState<Draft | null>(() => (existing ? null : withIds(draftFromSchemaTable(driver, null))))
+  const [activeTab, setActiveTab] = useState<TabId>('columns')
+  const [error, setError] = useState<string | null>(null)
+  const [showSql, setShowSql] = useState(true)
+  const [applying, setApplying] = useState(false)
+
+  useEffect(() => {
+    if (draft || !existing) return
+    if (structureQuery.data) {
+      const d = draftFromStructure(driver, structureQuery.data.structure, table?.comment ?? '')
+      setDraft(withIds(d, structureQuery.data.structure))
+    } else if (structureQuery.isError) {
+      setDraft(withIds(draftFromSchemaTable(driver, table)))
+    }
+  }, [draft, existing, structureQuery.data, structureQuery.isError, driver, table])
+
+  const detailed = !existing || !!structureQuery.data
+
+  const patch = useCallback(<K extends 'columns' | 'indexes' | 'foreignKeys' | 'triggers'>(key: K, fn: (items: Draft[K]) => Draft[K]) => {
+    setDraft((d) => (d ? { ...d, [key]: fn(d[key]) } : d))
   }, [])
 
-  const deleteColumn = useCallback((id: string) => {
-    setColumns((prev) => prev.filter((c) => c.id !== id))
-  }, [])
+  /** New items go away, existing ones are flagged (and can be restored). */
+  const toggleDelete = useCallback(<K extends 'columns' | 'indexes' | 'foreignKeys' | 'triggers'>(key: K, id: string) => {
+    patch(key, (items) => (items as Array<{ id: string; originalName: string | null; deleted: boolean }>)
+      .flatMap((x) => (x.id !== id ? [x] : x.originalName === null ? [] : [{ ...x, deleted: !x.deleted }])) as Draft[K])
+  }, [patch])
 
-  const addColumn = useCallback(() => {
-    setColumns((prev) => [
-      ...prev,
-      {
-        id: nextColId(),
-        originalName: null,
-        name: '',
-        dataType: driver === 'postgresql' ? 'text' : 'varchar',
-        size: driver === 'mysql' ? '255' : '',
-        decimal: '',
-        nullable: true,
-        defaultValue: '',
-        primaryKey: false,
-        originalPrimaryKey: false,
-        deleted: false,
-        modified: false,
-      },
-    ])
-  }, [driver])
+  const update = useCallback(<K extends 'columns' | 'indexes' | 'foreignKeys' | 'triggers'>(key: K) =>
+    (id: string, p: Partial<Draft[K][number]>) => patch(key, (items) => (items as Array<{ id: string }>).map((x) => (x.id === id ? { ...x, ...p } : x)) as Draft[K]),
+  [patch])
 
-  // ── Drag & drop ──────────────────────────────────
-  const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
-    useSensor(KeyboardSensor),
-  )
-
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }), useSensor(KeyboardSensor))
   const handleDragEnd = useCallback((event: DragEndEvent) => {
     const { active, over } = event
     if (!over || active.id === over.id) return
-    setColumns((prev) => {
-      const oldIdx = prev.findIndex((c) => c.id === active.id)
-      const newIdx = prev.findIndex((c) => c.id === over.id)
-      return arrayMove(prev, oldIdx, newIdx)
-    })
-  }, [])
+    patch('columns', (cols) => arrayMove(cols, cols.findIndex((c) => c.id === active.id), cols.findIndex((c) => c.id === over.id)))
+  }, [patch])
 
-  // ── Has changes? ─────────────────────────────────
-  const hasChanges = useMemo(() => {
-    if (tableName !== originalName.current) return true
-    if (tableComment !== originalComment.current) return true
-    for (const col of columns) {
-      if (col.originalName === null) return true
-      if (col.deleted) return true
-      if (col.modified) return true
-    }
-    if (indexes.some((idx) => idx.deleted || idx.originalName === null)) return true
-    if (foreignKeys.some((fk) => fk.deleted || fk.originalName === null)) return true
-    return false
-  }, [tableName, tableComment, columns, indexes, foreignKeys])
+  const tableName = draft?.name ?? ''
+  const ddl = useMemo(() => (draft ? generateStructureDdl(driver, draft) : { statements: [], warnings: [] }), [draft, driver])
 
-  // ── SQL generation & execution ───────────────────
-  const generateSQL = useCallback((): string[] => {
-    const stmts: string[] = []
-    const q = driver === 'postgresql' ? quoteIdent : backtickIdent
-    const tbl = q(originalName.current || tableName)
-    const isNew = !table || !table.name
-
-    if (isNew) {
-      // CREATE TABLE
-      const newCols = columns.filter((c) => !c.deleted)
-      if (newCols.length === 0) return []
-      const colDefs = newCols.map((c) => {
-        let def = `  ${q(c.name)} ${buildTypeDef(c.dataType, c.size, c.decimal)}`
-        if (!c.nullable) def += ' NOT NULL'
-        if (c.defaultValue) def += ` DEFAULT ${c.defaultValue}`
-        if (c.primaryKey) def += ' PRIMARY KEY'
-        return def
-      })
-      stmts.push(`CREATE TABLE ${q(tableName)} (\n${colDefs.join(',\n')}\n)`)
-      if (tableComment) {
-        if (driver === 'postgresql') {
-          stmts.push(`COMMENT ON TABLE ${q(tableName)} IS '${tableComment.replace(/'/g, "''")}'`)
-        }
-      }
-      return stmts
-    }
-
-    // ALTER TABLE flow
-    // Rename table
-    if (tableName !== originalName.current) {
-      if (driver === 'postgresql') {
-        stmts.push(`ALTER TABLE ${tbl} RENAME TO ${q(tableName)}`)
-      } else {
-        stmts.push(`ALTER TABLE ${tbl} RENAME TO ${q(tableName)}`)
-      }
-    }
-
-    const effectiveTable = q(tableName)
-
-    // Comment on table
-    if (tableComment) {
-      if (driver === 'postgresql') {
-        stmts.push(`COMMENT ON TABLE ${effectiveTable} IS '${tableComment.replace(/'/g, "''")}'`)
-      } else {
-        stmts.push(`ALTER TABLE ${effectiveTable} COMMENT = '${tableComment.replace(/'/g, "''")}'`)
-      }
-    }
-
-    // Drop deleted columns
-    for (const col of columns) {
-      if (col.deleted && col.originalName) {
-        stmts.push(`ALTER TABLE ${effectiveTable} DROP COLUMN ${q(col.originalName)}`)
-      }
-    }
-
-    // Rename columns
-    for (const col of columns) {
-      if (col.deleted || col.originalName === null) continue
-      if (col.name !== col.originalName) {
-        if (driver === 'postgresql') {
-          stmts.push(`ALTER TABLE ${effectiveTable} RENAME COLUMN ${q(col.originalName)} TO ${q(col.name)}`)
-        } else {
-          stmts.push(`ALTER TABLE ${effectiveTable} RENAME COLUMN ${q(col.originalName)} TO ${q(col.name)}`)
-        }
-      }
-    }
-
-    // Add new columns
-    for (const col of columns) {
-      if (col.deleted || col.originalName !== null) continue
-      const typeDef = buildTypeDef(col.dataType, col.size, col.decimal)
-      const nullable = col.nullable ? '' : ' NOT NULL'
-      const def = col.defaultValue ? ` DEFAULT ${col.defaultValue}` : ''
-      stmts.push(`ALTER TABLE ${effectiveTable} ADD COLUMN ${q(col.name)} ${typeDef}${nullable}${def}`)
-    }
-
-    // Modify existing columns (type changes)
-    for (const col of columns) {
-      if (col.deleted || col.originalName === null || !col.modified) continue
-      // Skip if only name changed (already handled above)
-      if (col.name !== col.originalName) continue
-
-      const typeDef = buildTypeDef(col.dataType, col.size, col.decimal)
-
-      if (driver === 'postgresql') {
-        stmts.push(`ALTER TABLE ${effectiveTable} ALTER COLUMN ${q(col.name)} TYPE ${typeDef}`)
-        if (col.nullable) {
-          stmts.push(`ALTER TABLE ${effectiveTable} ALTER COLUMN ${q(col.name)} DROP NOT NULL`)
-        } else {
-          stmts.push(`ALTER TABLE ${effectiveTable} ALTER COLUMN ${q(col.name)} SET NOT NULL`)
-        }
-        if (col.defaultValue) {
-          stmts.push(`ALTER TABLE ${effectiveTable} ALTER COLUMN ${q(col.name)} SET DEFAULT ${col.defaultValue}`)
-        } else {
-          stmts.push(`ALTER TABLE ${effectiveTable} ALTER COLUMN ${q(col.name)} DROP DEFAULT`)
-        }
-      } else {
-        const nullable = col.nullable ? '' : ' NOT NULL'
-        const def = col.defaultValue ? ` DEFAULT ${col.defaultValue}` : ''
-        stmts.push(`ALTER TABLE ${effectiveTable} MODIFY COLUMN ${q(col.name)} ${typeDef}${nullable}${def}`)
-      }
-    }
-
-    // Column reorder (MySQL only)
-    if (driver === 'mysql') {
-      const activeColumns = columns.filter((c) => !c.deleted)
-      for (let i = 0; i < activeColumns.length; i++) {
-        const col = activeColumns[i]!
-        if (col.originalName === null) continue // new columns already added
-        const prev = activeColumns[i - 1]
-        const afterClause = i === 0 ? 'FIRST' : `AFTER ${q(prev!.name)}`
-        const typeDef = buildTypeDef(col.dataType, col.size, col.decimal)
-        const nullable = col.nullable ? '' : ' NOT NULL'
-        const def = col.defaultValue ? ` DEFAULT ${col.defaultValue}` : ''
-        stmts.push(`ALTER TABLE ${effectiveTable} MODIFY COLUMN ${q(col.name)} ${typeDef}${nullable}${def} ${afterClause}`)
-      }
-    }
-
-    // PRIMARY KEY changes
-    const originalPKCols = columns.filter((c) => c.originalName !== null && c.originalPrimaryKey && !c.deleted)
-    const newPKCols = columns.filter((c) => !c.deleted && c.primaryKey)
-    const pkChanged =
-      originalPKCols.length !== newPKCols.length ||
-      originalPKCols.some((c) => !c.primaryKey) ||
-      newPKCols.some((c) => c.originalName === null || !c.originalPrimaryKey)
-    if (pkChanged) {
-      if (originalPKCols.length > 0) {
-        if (driver === 'postgresql') {
-          stmts.push(`ALTER TABLE ${effectiveTable} DROP CONSTRAINT ${q(`${tableName}_pkey`)}`)
-        } else {
-          stmts.push(`ALTER TABLE ${effectiveTable} DROP PRIMARY KEY`)
-        }
-      }
-      if (newPKCols.length > 0) {
-        const cols = newPKCols.map((c) => q(c.name)).join(', ')
-        stmts.push(`ALTER TABLE ${effectiveTable} ADD PRIMARY KEY (${cols})`)
-      }
-    }
-
-    // DROP INDEX for deleted existing indexes
-    for (const idx of indexes) {
-      if (!idx.deleted || idx.originalName === null) continue
-      if (driver === 'postgresql') {
-        stmts.push(`DROP INDEX ${q(idx.originalName)}`)
-      } else {
-        stmts.push(`DROP INDEX ${q(idx.originalName)} ON ${q(tableName)}`)
-      }
-    }
-
-    // CREATE INDEX for new non-deleted indexes with at least one column
-    for (const idx of indexes) {
-      if (idx.deleted || idx.originalName !== null || !idx.name.trim() || idx.columns.length === 0) continue
-      const uniq = idx.unique ? 'UNIQUE ' : ''
-      const cols = idx.columns.map(q).join(', ')
-      stmts.push(`CREATE ${uniq}INDEX ${q(idx.name)} ON ${q(tableName)} (${cols})`)
-    }
-
-    // DROP CONSTRAINT for deleted existing foreign keys
-    for (const fk of foreignKeys) {
-      if (!fk.deleted || fk.originalName === null) continue
-      if (driver === 'postgresql') {
-        stmts.push(`ALTER TABLE ${effectiveTable} DROP CONSTRAINT ${q(fk.originalName)}`)
-      } else {
-        stmts.push(`ALTER TABLE ${effectiveTable} DROP FOREIGN KEY ${q(fk.originalName)}`)
-      }
-    }
-
-    // ADD CONSTRAINT for new foreign keys
-    for (const fk of foreignKeys) {
-      if (fk.deleted || fk.originalName !== null || !fk.name.trim() || fk.fields.length === 0 || !fk.referencedTable.trim() || fk.referencedFields.length === 0) continue
-      const fields = fk.fields.map(q).join(', ')
-      const refFields = fk.referencedFields.map(q).join(', ')
-      const refTable = fk.referencedDatabase ? `${q(fk.referencedDatabase)}.${q(fk.referencedTable)}` : q(fk.referencedTable)
-      stmts.push(`ALTER TABLE ${effectiveTable} ADD CONSTRAINT ${q(fk.name)} FOREIGN KEY (${fields}) REFERENCES ${refTable} (${refFields}) ON DELETE ${fk.onDelete} ON UPDATE ${fk.onUpdate}`)
-    }
-
-    return stmts
-  }, [columns, indexes, foreignKeys, driver, table, tableName, tableComment])
-
-  const [error, setError] = useState<string | null>(null)
-  const [showSqlPreview, setShowSqlPreview] = useState(false)
+  const liveColumns = useMemo(() => (draft?.columns ?? []).filter((c) => !c.deleted && c.name.trim()).map((c) => c.name), [draft])
+  const tables = useMemo<TableEntry[]>(() => (schema.data?.tables ?? [])
+    .filter((x) => !x.type || x.type === 'table')
+    .map((x) => {
+      const { schema: s, name } = splitTableName(x)
+      return { key: x.name, schema: s, name, columns: x.columns.map((c) => c.name) }
+    }), [schema.data])
+  // The edited table may be referenced by itself (with its edited columns).
+  const fkTables = useMemo(() => tables.map((e) => (draft?.originalName && e.name === draft.originalName && (e.schema ?? null) === (draft.schema ?? e.schema ?? null) ? { ...e, columns: liveColumns } : e)), [tables, draft, liveColumns])
 
   const applyChanges = useCallback(async () => {
     setError(null)
-    const statements = generateSQL()
-    for (const sql of statements) {
-      const stream = readSSE('/query', { connectionId, sql, limit: 1, force: true })
-      for await (const event of stream) {
-        if (event.event === '__http') {
-          const body = event.data as { status: number; body: Record<string, unknown> }
-          const msg = (body.body?.message ?? body.body?.title ?? 'SQL error') as string
-          setError(`${msg}\n\nSQL: ${sql}`)
-          return
+    setApplying(true)
+    let done = 0
+    try {
+      for (const sql of ddl.statements) {
+        const stream = readSSE('/query', { connectionId, database: database ?? undefined, sql, limit: 1, force: true, source: 'action' })
+        for await (const event of stream) {
+          let message: string | null = null
+          if (event.event === '__http') {
+            const body = event.data as { status: number; body: Record<string, unknown> }
+            message = (body.body?.message ?? body.body?.title ?? 'SQL error') as string
+          } else if (event.event === 'error') {
+            message = (event.data as { message: string }).message
+          }
+          if (message !== null) {
+            setError(`${message}\n\nSQL: ${sql}${done ? `\n\n${t('structure.partiallyApplied', { n: done })}` : ''}`)
+            if (done) void qc.invalidateQueries({ queryKey: ['table-structure', connectionId] })
+            return
+          }
         }
-        if (event.event === 'error') {
-          const d = event.data as { message: string }
-          setError(`${d.message}\n\nSQL: ${sql}`)
-          return
-        }
+        done++
       }
+      void qc.invalidateQueries({ queryKey: ['table-structure', connectionId] })
+      onClose()
+    } finally {
+      setApplying(false)
     }
-    onClose()
-  }, [generateSQL, connectionId, onClose])
+  }, [ddl.statements, connectionId, database, onClose, qc, t])
 
-  // ── Column IDs for sortable context ──────────────
-  const columnIds = useMemo(() => columns.map((c) => c.id), [columns])
+  const addColumn = () => patch('columns', (cols) => [...cols, {
+    id: uuid(), originalName: null, name: '', dataType: DEFAULT_TYPE[driver], nullable: true, defaultValue: '', identity: false, comment: '', primaryKey: false, deleted: false,
+  }])
+  const addIndex = () => patch('indexes', (items) => [...items, {
+    id: uuid(), originalName: null, name: `ix_${tableName || 'table'}_${items.length + 1}`, columns: [], unique: false, method: '', where: '', include: [], deleted: false,
+  }])
+  const addForeignKey = () => patch('foreignKeys', (items) => [...items, {
+    id: uuid(), originalName: null, name: `fk_${tableName || 'table'}_${items.length + 1}`, columns: [], referencedSchema: '', referencedTable: '', referencedColumns: [], onDelete: 'NO ACTION', onUpdate: 'NO ACTION', deleted: false,
+  }])
+  const templateFor = (name: string) => triggerTemplate(driver, tableName || 'table', draft?.schema ?? null, name)
+  const addTrigger = () => patch('triggers', (items) => {
+    const name = `trg_${tableName || 'table'}_${items.length + 1}`
+    const sql = templateFor(name)
+    return [...items, { id: uuid(), originalName: null, name, sql, originalSql: '', enabled: true, originalEnabled: true, deleted: false }]
+  })
+  const updateTrigger = (id: string, p: Partial<Trg>) => patch('triggers', (items) => items.map((x) => {
+    if (x.id !== id) return x
+    // Renaming a new trigger follows in its untouched template.
+    if (p.name !== undefined && x.originalName === null && x.sql === templateFor(x.name)) return { ...x, ...p, sql: templateFor(p.name) }
+    return { ...x, ...p }
+  }))
+  const resetTemplate = (id: string) => patch('triggers', (items) => items.map((x) => (x.id === id ? { ...x, sql: templateFor(x.name) } : x)))
+  const setOptions = (p: Partial<TableOptions>) => setDraft((d) => (d ? { ...d, options: { ...d.options, ...p } } : d))
 
-  // ── Render ───────────────────────────────────────
+  const tabs: Array<{ id: TabId; label: string; count?: number | undefined; disabled?: boolean }> = [
+    { id: 'columns', label: t('table.columns'), count: draft?.columns.filter((c) => !c.deleted).length },
+    { id: 'indexes', label: t('table.indexes'), count: draft?.indexes.filter((x) => !x.deleted).length, disabled: !detailed },
+    { id: 'foreignKeys', label: t('table.foreignKeys'), count: draft?.foreignKeys.filter((x) => !x.deleted).length, disabled: !detailed },
+    { id: 'triggers', label: t('table.triggers'), count: draft?.triggers.filter((x) => !x.deleted).length, disabled: !detailed },
+    { id: 'options', label: t('table.options') },
+  ]
+
+  if (!draft) {
+    return (
+      <div className="flex flex-1 items-center justify-center gap-2 text-sm text-text-muted">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        {t('structure.loading')}
+      </div>
+    )
+  }
+
+  const sortable = driver === 'mysql' || !existing
+  const columnIds = draft.columns.map((c) => c.id)
+  const hasChanges = ddl.statements.length > 0 || ddl.warnings.length > 0
+
   return (
-    <div className="flex flex-col h-full bg-card">
+    <div className="flex flex-col h-full min-h-0 bg-card">
+      <datalist id={`types-${driver}`}>
+        {TYPES[driver].map((ty) => <option key={ty} value={ty} />)}
+      </datalist>
+
       {/* ── Header: table name + comment ──────────── */}
       <div className="flex gap-4 px-4 py-3 border-b border-border-subtle">
         <div className="flex flex-col gap-1 flex-shrink-0">
           <label className="text-xs font-medium text-text-muted">{t('table.tableName')}</label>
           <Input
-            value={tableName}
-            onChange={(e) => setTableName(e.target.value)}
+            value={draft.name}
+            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
             placeholder="table_name"
-            className="h-8 font-mono text-sm w-[200px]"
+            className="h-8 font-mono text-sm w-[220px]"
           />
+          {draft.schema && <span className="text-[10px] font-mono text-text-muted">{draft.schema}</span>}
         </div>
-        <div className="flex flex-col gap-1 flex-1">
-          <label className="text-xs font-medium text-text-muted">{t('table.comment')}</label>
-          <textarea
-            value={tableComment}
-            onChange={(e) => setTableComment(e.target.value)}
-            placeholder="…"
-            rows={2}
-            className="w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-ring resize-none"
-          />
-        </div>
+        {driver !== 'sqlite' && (
+          <div className="flex flex-col gap-1 flex-1">
+            <label className="text-xs font-medium text-text-muted">{t('table.comment')}</label>
+            <textarea
+              value={draft.comment}
+              onChange={(e) => setDraft({ ...draft, comment: e.target.value })}
+              placeholder="…"
+              rows={2}
+              className="w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-ring resize-none"
+            />
+          </div>
+        )}
       </div>
+
+      {existing && structureQuery.isError && (
+        <div className="mx-4 mt-2 flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+          <AlertTriangle className="h-3.5 w-3.5 mt-0.5 flex-shrink-0" />
+          {t('structure.loadFailed', { error: structureQuery.error instanceof Error ? structureQuery.error.message : String(structureQuery.error) })}
+        </div>
+      )}
 
       {/* ── Tabs ──────────────────────────────────── */}
       <div className="flex items-center gap-0 px-4 border-b border-border-subtle">
-        {TABS.map((tab) => (
+        {tabs.map((tab) => (
           <button
-            key={tab}
+            key={tab.id}
             type="button"
-            onClick={() => setActiveTab(tab)}
+            disabled={tab.disabled}
+            onClick={() => setActiveTab(tab.id)}
             className={cn(
-              'px-3 py-2 text-xs font-medium transition-colors border-b-2 -mb-px',
-              activeTab === tab
-                ? 'border-primary text-foreground'
-                : 'border-transparent text-text-muted hover:text-foreground',
+              'px-3 py-2 text-xs font-medium transition-colors border-b-2 -mb-px disabled:opacity-40 disabled:cursor-not-allowed',
+              activeTab === tab.id ? 'border-primary text-foreground' : 'border-transparent text-text-muted hover:text-foreground',
             )}
           >
-            {tab}
+            {tab.label}
+            {tab.count ? <span className="ml-1 text-[10px] text-text-muted">{tab.count}</span> : null}
           </button>
         ))}
       </div>
 
       {/* ── Tab content ───────────────────────────── */}
-      <div className="flex-1 overflow-auto">
-        {/* ── Columns tab ─────────────────────────── */}
-        {activeTab === 'Colonnes' && (
+      <div className="flex-1 min-h-0 overflow-auto">
+        {activeTab === 'columns' && (
           <div className="flex flex-col">
-            {/* Header row */}
-            <div className="flex items-center gap-1.5 px-2 h-7 border-b border-border-subtle bg-surface-raised/50 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-              <div className="w-[22px]" /> {/* drag handle spacer */}
-              <div className="flex-1 min-w-[100px]">{t('table.columnName')}</div>
-              <div className="min-w-[120px]">{t('table.columnType')}</div>
-              <div className="w-16">Size</div>
-              <div className="w-8 text-center">{t('table.columnNullable').slice(0, 4)}</div>
-              <div className="w-24">{t('table.columnDefault')}</div>
-              <div className="w-6 text-center">PK</div>
-              <div className="w-7" /> {/* delete spacer */}
+            <div className="flex items-center gap-1.5 px-2 h-7 border-b border-border-subtle bg-surface-raised/50 text-[10px] font-semibold uppercase tracking-wider text-text-muted border-l-2 border-l-transparent">
+              <div className="w-4" />
+              <div className="flex-1 min-w-[90px]">{t('table.columnName')}</div>
+              <div className="w-36">{t('table.columnType')}</div>
+              <div className="w-10 text-center">NULL</div>
+              <div className="w-28">{t('table.columnDefault')}</div>
+              <Tip label={t('structure.identity')}><div className="w-8 text-center">AI</div></Tip>
+              <div className="w-8 text-center"><Key className="inline h-3 w-3" /></div>
+              {driver !== 'sqlite' && <div className="w-28">{t('structure.columnComment')}</div>}
+              <div className="w-7" />
             </div>
-
-            {/* Column rows */}
-            <DndContext
-              sensors={sensors}
-              collisionDetection={closestCenter}
-              onDragEnd={handleDragEnd}
-            >
+            <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
               <SortableContext items={columnIds} strategy={verticalListSortingStrategy}>
-                {columns.map((col) => (
-                  <SortableColumnRow
-                    key={col.id}
-                    col={col}
-                    driver={driver}
-                    onUpdate={updateColumn}
-                    onDelete={deleteColumn}
-                  />
+                {draft.columns.map((col) => (
+                  <ColumnRow key={col.id} col={col} driver={driver} sortable={sortable} onUpdate={update('columns')} onDelete={(id) => toggleDelete('columns', id)} />
                 ))}
               </SortableContext>
             </DndContext>
-
-            {/* Add column button */}
             <div className="px-2 py-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-7 text-xs gap-1 text-text-muted hover:text-foreground"
-                onClick={addColumn}
-              >
+              <Button variant="ghost" size="sm" className="h-7 text-xs gap-1 text-text-muted hover:text-foreground" onClick={addColumn}>
                 <Plus className="h-3.5 w-3.5" />
                 {t('table.addColumn')}
               </Button>
@@ -994,119 +641,127 @@ export function TableStructureEditor({ table, connectionId, driver, onClose }: P
           </div>
         )}
 
-        {/* ── Index tab ───────────────────────────── */}
-        {activeTab === 'Index' && (
-          <IndexEditor
-            columns={columns.filter((c) => !c.deleted)}
-            indexes={indexes}
-            onIndexesChange={setIndexes}
-          />
-        )}
-
-        {/* ── Foreign keys tab ────────────────────── */}
-        {activeTab === 'Clés étrangères' && (
-          <ForeignKeyEditor
-            columns={columns.filter((c) => !c.deleted)}
-            foreignKeys={foreignKeys}
-            onForeignKeysChange={setForeignKeys}
-          />
-        )}
-
-        {/* ── Triggers tab ────────────────────────── */}
-        {activeTab === 'Triggers' && (
-          <div className="flex items-center justify-center h-32 text-sm text-text-muted">
-            Trigger management — coming soon
+        {activeTab === 'indexes' && (
+          <div className="flex flex-col">
+            {draft.indexes.length === 0 && <div className="px-4 py-3 text-xs text-text-muted">{t('structure.noIndexes')}</div>}
+            {draft.indexes.map((idx) => (
+              <IndexRow key={idx.id} idx={idx} driver={driver} columns={liveColumns} onUpdate={update('indexes')} onDelete={(id) => toggleDelete('indexes', id)} />
+            ))}
+            <div className="px-2 py-2">
+              <Button variant="ghost" size="sm" className="h-7 text-xs gap-1 text-text-muted hover:text-foreground" onClick={addIndex}>
+                <Plus className="h-3.5 w-3.5" />
+                {t('structure.addIndex')}
+              </Button>
+            </div>
           </div>
         )}
 
-        {/* ── Options tab ─────────────────────────── */}
-        {activeTab === 'Options' && (
+        {activeTab === 'foreignKeys' && (
+          <div className="flex flex-col">
+            {draft.foreignKeys.length === 0 && <div className="px-4 py-3 text-xs text-text-muted">{t('structure.noForeignKeys')}</div>}
+            {draft.foreignKeys.map((fk) => (
+              <ForeignKeyRow
+                key={fk.id}
+                fk={fk}
+                driver={driver}
+                columns={liveColumns}
+                tables={fkTables}
+                ownSchema={draft.schema}
+                onUpdate={update('foreignKeys')}
+                onDelete={(id) => toggleDelete('foreignKeys', id)}
+              />
+            ))}
+            <div className="px-2 py-2">
+              <Button variant="ghost" size="sm" className="h-7 text-xs gap-1 text-text-muted hover:text-foreground" onClick={addForeignKey}>
+                <Plus className="h-3.5 w-3.5" />
+                {t('structure.addForeignKey')}
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'triggers' && (
+          <div className="flex flex-col">
+            {draft.triggers.length === 0 && <div className="px-4 py-3 text-xs text-text-muted">{t('structure.noTriggers')}</div>}
+            {draft.triggers.map((trg) => (
+              <TriggerRow key={trg.id} trg={trg} driver={driver} onUpdate={updateTrigger} onDelete={(id) => toggleDelete('triggers', id)} onResetTemplate={resetTemplate} />
+            ))}
+            <div className="flex items-center justify-between gap-2 px-2 py-2">
+              <Button variant="ghost" size="sm" className="h-7 text-xs gap-1 text-text-muted hover:text-foreground" onClick={addTrigger}>
+                <Plus className="h-3.5 w-3.5" />
+                {t('structure.addTrigger')}
+              </Button>
+              {!TRIGGER_TOGGLE[driver] && <span className="text-[11px] text-text-muted">{t('structure.noToggle')}</span>}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'options' && (
           <div className="p-4 space-y-4 max-w-md">
             {driver === 'mysql' ? (
               <>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-text-muted">Engine</label>
-                  <select
-                    value={mysqlOptions.engine}
-                    onChange={(e) => setMysqlOptions((o) => ({ ...o, engine: e.target.value }))}
-                    className="h-8 w-full rounded-md border border-border bg-background px-2 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
-                  >
-                    {MYSQL_ENGINES.map((eng) => (
-                      <option key={eng} value={eng}>{eng}</option>
-                    ))}
-                  </select>
+                  <Select value={draft.options?.engine ?? ''} onValueChange={(v) => setOptions({ engine: v })} className={cn(selectCls, 'h-8 w-full text-sm')}>
+                    <option value="">—</option>
+                    {MYSQL_ENGINES.map((eng) => <option key={eng} value={eng}>{eng}</option>)}
+                  </Select>
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-text-muted">Character set</label>
-                  <Input
-                    value={mysqlOptions.charset}
-                    onChange={(e) => setMysqlOptions((o) => ({ ...o, charset: e.target.value }))}
-                    placeholder="utf8mb4"
-                    className="h-8 text-sm"
-                  />
+                  <Input value={draft.options?.charset ?? ''} onChange={(e) => setOptions({ charset: e.target.value })} placeholder="utf8mb4" className="h-8 text-sm" />
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-text-muted">Collation</label>
-                  <Input
-                    value={mysqlOptions.collation}
-                    onChange={(e) => setMysqlOptions((o) => ({ ...o, collation: e.target.value }))}
-                    placeholder="utf8mb4_unicode_ci"
-                    className="h-8 text-sm"
-                  />
+                  <Input value={draft.options?.collation ?? ''} onChange={(e) => setOptions({ collation: e.target.value })} placeholder="utf8mb4_unicode_ci" className="h-8 text-sm" />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-text-muted">Auto Increment</label>
-                  <Input
-                    type="number"
-                    value={mysqlOptions.autoIncrement}
-                    onChange={(e) => setMysqlOptions((o) => ({ ...o, autoIncrement: e.target.value }))}
-                    placeholder="1"
-                    className="h-8 text-sm"
-                  />
+                  <label className="text-xs font-medium text-text-muted">Auto increment</label>
+                  <Input type="number" value={draft.options?.autoIncrement ?? ''} onChange={(e) => setOptions({ autoIncrement: e.target.value })} placeholder="1" className="h-8 text-sm" />
                 </div>
               </>
-            ) : (
+            ) : driver === 'postgresql' ? (
               <>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-text-muted">Tablespace</label>
-                  <Input
-                    value={pgOptions.tablespace}
-                    onChange={(e) => setPgOptions((o) => ({ ...o, tablespace: e.target.value }))}
-                    placeholder="pg_default"
-                    className="h-8 text-sm"
-                  />
+                  <Input value={draft.options?.tablespace ?? ''} onChange={(e) => setOptions({ tablespace: e.target.value })} placeholder="pg_default" className="h-8 text-sm" />
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-text-muted">Fill factor</label>
-                  <Input
-                    type="number"
-                    value={pgOptions.fillFactor}
-                    onChange={(e) => setPgOptions((o) => ({ ...o, fillFactor: e.target.value }))}
-                    placeholder="100"
-                    className="h-8 text-sm"
-                  />
+                  <Input type="number" value={draft.options?.fillFactor ?? ''} onChange={(e) => setOptions({ fillFactor: e.target.value })} placeholder="100" className="h-8 text-sm" />
                 </div>
               </>
+            ) : (
+              <p className="text-xs text-text-muted">{t('structure.noOptions')}</p>
             )}
           </div>
         )}
       </div>
 
+      {/* ── Warnings ──────────────────────────────── */}
+      {ddl.warnings.length > 0 && (
+        <div className="mx-4 mb-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+          <div className="mb-1 font-semibold">{t('structure.warnings')}</div>
+          <ul className="list-disc pl-4 space-y-0.5">
+            {ddl.warnings.map((w, i) => <li key={i}>{w}</li>)}
+          </ul>
+        </div>
+      )}
+
       {/* ── SQL Preview ───────────────────────────── */}
-      {showSqlPreview && (
+      {showSql && (
         <div className="mx-4 mb-2 rounded-md border border-border-subtle bg-surface-raised">
           <div className="flex items-center justify-between px-3 py-1.5 border-b border-border-subtle">
             <span className="text-[10px] font-semibold uppercase tracking-wider text-text-muted">SQL</span>
           </div>
-          <pre className="px-3 py-2 text-xs font-mono text-foreground whitespace-pre-wrap overflow-auto max-h-48">
-            {generateSQL().join(';\n\n') || '-- Aucune modification'}
+          <pre className="px-3 py-2 text-xs font-mono text-foreground whitespace-pre-wrap overflow-auto max-h-56">
+            {ddl.statements.length ? previewDdl(ddl.statements) : t('structure.noChanges')}
           </pre>
         </div>
       )}
 
-      {/* ── Error ─────────────────────────────────── */}
       {error && (
-        <div className="mx-4 mb-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive whitespace-pre-wrap">
+        <div className="mx-4 mb-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive whitespace-pre-wrap max-h-40 overflow-auto">
           {error}
         </div>
       )}
@@ -1117,26 +772,19 @@ export function TableStructureEditor({ table, connectionId, driver, onClose }: P
           <Button variant="ghost" size="sm" onClick={onClose}>
             {t('common.cancel')}
           </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            className={showSqlPreview ? 'text-foreground' : 'text-text-muted'}
-            onClick={() => setShowSqlPreview((v) => !v)}
-          >
+          <Button variant="ghost" size="sm" className={showSql ? 'text-foreground' : 'text-text-muted'} onClick={() => setShowSql((v) => !v)}>
             <Code2 className="h-3.5 w-3.5 mr-1.5" />
-            SQL
+            SQL{ddl.statements.length ? ` (${ddl.statements.length})` : ''}
           </Button>
         </div>
-        {hasChanges && !tableName.trim() && (
-          <span className="text-xs text-destructive">{t('table.tableNameRequired')}</span>
-        )}
-        {hasChanges && tableName.trim() && (
+        {hasChanges && !draft.name.trim() && <span className="text-xs text-destructive">{t('table.tableNameRequired')}</span>}
+        {ddl.statements.length > 0 && draft.name.trim() && (
           <div className="w-64">
-            <SlideToConfirm
-              variant="default"
-              label={t('table.slideToApply')}
-              onConfirm={applyChanges}
-            />
+            {applying ? (
+              <div className="flex items-center justify-center gap-2 text-xs text-text-muted"><Loader2 className="h-3.5 w-3.5 animate-spin" /></div>
+            ) : (
+              <SlideToConfirm variant="default" label={t('table.slideToApply')} onConfirm={() => { setShowSql(true); void applyChanges() }} />
+            )}
           </div>
         )}
       </div>

@@ -1,3 +1,4 @@
+import { useEditorStore } from '@/stores/editor.store'
 // src/web/src/components/overview/ConnectionHealthCard.tsx
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -5,6 +6,7 @@ import { connectionsApi } from '@/api/connections'
 import { useI18n } from '@/i18n'
 import { Server, Globe, Type, RefreshCw } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { Tip } from '@/components/ui/tooltip'
 
 type Props = { connectionId: string }
 
@@ -13,9 +15,10 @@ export function ConnectionHealthCard({ connectionId }: Props) {
   const [checking, setChecking] = useState(false)
   const [latency, setLatency] = useState<number | null>(null)
 
+  const activeDatabase = useEditorStore((s) => s.activeDatabase)
   const { data: stats } = useQuery({
-    queryKey: ['dbstats', connectionId],
-    queryFn: () => connectionsApi.stats(connectionId),
+    queryKey: ['dbstats', connectionId, activeDatabase ?? ''],
+    queryFn: () => connectionsApi.stats(connectionId, activeDatabase),
     staleTime: 5 * 60_000,
     retry: 1,
   })
@@ -44,7 +47,7 @@ export function ConnectionHealthCard({ connectionId }: Props) {
         <div key={label} className="rounded-lg border border-border bg-card px-4 py-3 flex items-center gap-3">
           <Icon className={`h-8 w-8 ${color} flex-shrink-0 opacity-80`} />
           <div className="min-w-0">
-            <p className="text-lg font-semibold truncate" title={value}>{value}</p>
+            <Tip label={value}><p className="text-lg font-semibold truncate">{value}</p></Tip>
             <p className="text-xs text-muted-foreground mt-0.5">{label}</p>
           </div>
         </div>

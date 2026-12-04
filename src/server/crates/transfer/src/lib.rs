@@ -9,6 +9,8 @@
 //! `POST /api/v1/import/map-columns` (AI column mapping) lives in the copilot
 //! crate.
 
+pub mod ai_generate;
+mod ai_route;
 pub mod import;
 pub mod mongo;
 pub mod sync;
@@ -20,7 +22,7 @@ mod fake;
 use axum::{extract::State, response::Response, routing::post, Router};
 use dblumi_base::{auth::AuthUser, validate::JsonBody, ApiError, AppState};
 use dblumi_engine::dblumi_driver::DbDriver;
-use dblumi_engine::{pool_of, resolve, sse_response, type_error};
+use dblumi_engine::{pool_of, resolve_in, sse_response, type_error};
 use serde_json::{json, Value};
 
 use crate::import::{IfExists, ImportColumn, ImportRequest, IMPORT_TYPES};
@@ -28,7 +30,10 @@ use crate::sync::{SyncOptions, TableMapping};
 use crate::zod::{at, Seg, Zod};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/v1/import", post(import_data)).route("/api/v1/sync", post(sync_data))
+    Router::new()
+        .route("/api/v1/import", post(import_data))
+        .route("/api/v1/sync", post(sync_data))
+        .merge(ai_route::routes())
 }
 
 // ── POST /import ─────────────────────────────
@@ -87,7 +92,8 @@ fn parse_import(body: &Value) -> Result<(String, ImportRequest), ApiError> {
 async fn import_data(State(state): State<AppState>, user: AuthUser, JsonBody(body): JsonBody) -> Result<Response, ApiError> {
     let (connection_id, req) = parse_import(&body)?;
 
-    let Ok(conn) = resolve(&state, &connection_id, &user.id).await else {
+    let database = body.get("database").and_then(Value::as_str).map(str::to_owned);
+    let Ok(conn) = resolve_in(&state, &connection_id, &user.id, database).await else {
         return Ok(type_error(404, "Connexion introuvable ou non autorisée."));
     };
     let driver = conn.driver();
@@ -119,8 +125,15 @@ async fn import_data(State(state): State<AppState>, user: AuthUser, JsonBody(bod
 struct SyncRequest {
     source_id: String,
     target_id: String,
+    /// The database of each side (the explorer's drag and drop); none: the connection's.
+    source_db: Option<String>,
+    target_db: Option<String>,
     tables: Vec<TableMapping>,
     options: SyncOptions,
+}
+
+fn optional_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
 fn parse_sync(body: &Value) -> Result<SyncRequest, ApiError> {
@@ -152,6 +165,8 @@ fn parse_sync(body: &Value) -> Result<SyncRequest, ApiError> {
     Ok(SyncRequest {
         source_id: source_id.unwrap_or_default(),
         target_id: target_id.unwrap_or_default(),
+        source_db: optional_str(obj.get("sourceDatabase")),
+        target_db: optional_str(obj.get("targetDatabase")),
         tables,
         options: SyncOptions {
             include_constraints: include_constraints.unwrap_or(false),
@@ -163,17 +178,18 @@ fn parse_sync(body: &Value) -> Result<SyncRequest, ApiError> {
 async fn sync_data(State(state): State<AppState>, user: AuthUser, JsonBody(body): JsonBody) -> Result<Response, ApiError> {
     let req = parse_sync(&body)?;
 
-    let Ok(source) = resolve(&state, &req.source_id, &user.id).await else {
+    let Ok(source) = resolve_in(&state, &req.source_id, &user.id, req.source_db.clone()).await else {
         return Ok(type_error(404, "Source connection not found."));
     };
-    let Ok(target) = resolve(&state, &req.target_id, &user.id).await else {
+    let Ok(target) = resolve_in(&state, &req.target_id, &user.id, req.target_db.clone()).await else {
         return Ok(type_error(404, "Target connection not found."));
     };
     let unsupported = [source.driver(), target.driver()].into_iter().find(|d: &DbDriver| !d.support().sync);
     if let Some(d) = unsupported {
         return Ok(type_error(400, &format!("Synchronisation non supportée pour {}.", d.label())));
     }
-    if req.source_id == req.target_id && req.tables.iter().any(|t| t.source == t.target) {
+    let same_database = req.source_id == req.target_id && source.target() == target.target();
+    if same_database && req.tables.iter().any(|t| t.source == t.target) {
         return Ok(type_error(400, "La source et la cible désignent la même table."));
     }
 

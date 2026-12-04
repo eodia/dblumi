@@ -10,6 +10,7 @@ use dblumi_driver::{ConnectContext, DbDriver, DriverError, DriverPool, DriverRes
 use tokio::sync::OnceCell;
 
 use crate::registry::driver_for;
+use crate::tunnel::{self, Tunnel};
 
 type PoolResult = Result<Arc<dyn DriverPool>, DriverError>;
 
@@ -18,6 +19,8 @@ struct Entry {
     driver: DbDriver,
     /// `opts.database` of the live client (Trino, MongoDB, Snowflake).
     database: Option<String>,
+    /// The SSH tunnel the pool goes through, closed with it.
+    tunnel: Option<Tunnel>,
 }
 
 /// A creation in flight, awaited by every concurrent caller.
@@ -25,6 +28,8 @@ struct Pending {
     cell: OnceCell<PoolResult>,
     /// Set by the first caller that registers (or discards) the result.
     settled: AtomicBool,
+    /// The SSH tunnel of a successful creation, until it is registered.
+    tunnel: Mutex<Option<Tunnel>>,
 }
 
 #[derive(Default)]
@@ -61,13 +66,22 @@ impl ConnectionManager {
     pub async fn get_pool(&self, id: &str, opts: &PoolOptions, ctx: &ConnectContext) -> DriverResult<Arc<dyn DriverPool>> {
         let pending = {
             let mut inner = self.lock();
-            if let Some(entry) = inner.pools.get(id) {
-                return Ok(entry.pool.clone());
+            if let Some(entry) = inner.pools.get_mut(id) {
+                if entry.tunnel.as_mut().is_none_or(Tunnel::is_alive) {
+                    return Ok(entry.pool.clone());
+                }
+                // The tunnel died (network loss, bastion restart): reconnect.
+                log::warn!("SSH tunnel closed, reconnecting (connectionId {id})");
+                if let Some(entry) = inner.pools.remove(id) {
+                    spawn_close(id.to_string(), entry);
+                }
             }
             inner
                 .pending
                 .entry(id.to_string())
-                .or_insert_with(|| Arc::new(Pending { cell: OnceCell::new(), settled: AtomicBool::new(false) }))
+                .or_insert_with(|| {
+                    Arc::new(Pending { cell: OnceCell::new(), settled: AtomicBool::new(false), tunnel: Mutex::new(None) })
+                })
                 .clone()
         };
 
@@ -75,12 +89,20 @@ impl ConnectionManager {
             .cell
             .get_or_init(|| async {
                 let driver = driver_for(opts.driver);
-                driver.connect(opts, ctx).await
+                if opts.ssh.is_none() {
+                    return driver.connect(opts, ctx).await;
+                }
+                // On failure the tunnel is dropped, which kills ssh.
+                let (tunnel, local) = tunnel::open(opts, ctx).await?;
+                let pool = driver.connect(&local, ctx).await?;
+                *pending.tunnel.lock().unwrap_or_else(|p| p.into_inner()) = Some(tunnel);
+                Ok(pool)
             })
             .await
             .clone();
 
         if !pending.settled.swap(true, Ordering::SeqCst) {
+            let tunnel = pending.tunnel.lock().unwrap_or_else(|p| p.into_inner()).take();
             let mut inner = self.lock();
             let current = inner.pending.get(id).is_some_and(|p| Arc::ptr_eq(p, &pending));
             if current {
@@ -91,27 +113,30 @@ impl ConnectionManager {
                     } else {
                         None
                     };
-                    inner.pools.insert(id.to_string(), Entry { pool: pool.clone(), driver: opts.driver, database });
+                    inner.pools.insert(id.to_string(), Entry { pool: pool.clone(), driver: opts.driver, database, tunnel });
                 }
             } else if let Ok(pool) = &result {
                 // Released while being created (credentials changed, database
                 // switched): never register a pool built from stale options.
-                spawn_close(id.to_string(), pool.clone());
+                spawn_close(id.to_string(), Entry { pool: pool.clone(), driver: opts.driver, database: None, tunnel });
             }
         }
         result
     }
 
     /// Forgets the pool immediately and closes it in the background (closing
-    /// may wait for running queries).
+    /// may wait for running queries), with the per-database pools of the same
+    /// connection (`id␟database`, see `ResolvedConnection::with_database`).
     pub fn release(&self, id: &str) {
-        let entry = {
+        let scoped = format!("{id}{}", crate::exec::SCOPE_SEP);
+        let entries: Vec<(String, Entry)> = {
             let mut inner = self.lock();
-            inner.pending.remove(id);
-            inner.pools.remove(id)
+            inner.pending.retain(|k, _| k != id && !k.starts_with(&scoped));
+            let keys: Vec<String> = inner.pools.keys().filter(|k| *k == id || k.starts_with(&scoped)).cloned().collect();
+            keys.into_iter().filter_map(|k| inner.pools.remove(&k).map(|e| (k, e))).collect()
         };
-        if let Some(entry) = entry {
-            spawn_close(id.to_string(), entry.pool);
+        for (key, entry) in entries {
+            spawn_close(key, entry);
         }
     }
 
@@ -138,21 +163,23 @@ impl ConnectionManager {
             inner.pending.clear();
             inner.pools.drain().collect()
         };
-        futures_util::future::join_all(entries.into_iter().map(|(id, e)| close(id, e.pool))).await;
+        futures_util::future::join_all(entries.into_iter().map(|(id, e)| close(id, e))).await;
     }
 }
 
-async fn close(id: String, pool: Arc<dyn DriverPool>) {
-    pool.close().await;
+/// Closes the pool, then its SSH tunnel (dropping it kills ssh).
+async fn close(id: String, entry: Entry) {
+    entry.pool.close().await;
+    drop(entry.tunnel);
     log::info!("Connection pool released (connectionId {id})");
 }
 
-fn spawn_close(id: String, pool: Arc<dyn DriverPool>) {
+fn spawn_close(id: String, entry: Entry) {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
-            handle.spawn(close(id, pool));
+            handle.spawn(close(id, entry));
         }
-        Err(_) => drop(pool),
+        Err(_) => drop(entry),
     }
 }
 
@@ -220,11 +247,11 @@ mod tests {
         let m = ConnectionManager::default();
         m.lock().pools.insert(
             "t".into(),
-            Entry { pool: Arc::new(Fake), driver: DbDriver::Trino, database: Some("hive/sales".into()) },
+            Entry { pool: Arc::new(Fake), driver: DbDriver::Trino, database: Some("hive/sales".into()), tunnel: None },
         );
         m.lock().pools.insert(
             "p".into(),
-            Entry { pool: Arc::new(Fake), driver: DbDriver::Postgresql, database: Some("db".into()) },
+            Entry { pool: Arc::new(Fake), driver: DbDriver::Postgresql, database: Some("db".into()), tunnel: None },
         );
         assert_eq!(m.live_database("t").as_deref(), Some("hive/sales"));
         assert_eq!(m.live_database("p"), None);

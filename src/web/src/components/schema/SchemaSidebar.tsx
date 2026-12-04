@@ -45,7 +45,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
-import { connectionsApi, type Connection, type SchemaTable } from '@/api/connections'
+import { connectionsApi, type Connection, type SchemaTable, schemaQuery } from '@/api/connections'
 import { useEditorStore } from '@/stores/editor.store'
 import { ConnectionModal } from '@/components/connections/ConnectionModal'
 import { ImportDialog } from '@/components/import/ImportDialog'
@@ -54,7 +54,8 @@ import { listTablesQuery, previewQuery } from '@/lib/query-dialect'
 
 type Props = { connections: Connection[] }
 
-import { DriverIcon } from '@/components/ui/driver-icon'
+import { ConnectionGlyph } from '@/components/ui/driver-icon'
+import { lookHex } from '@/components/ui/look'
 
 export function SchemaSidebar({ connections }: Props) {
   const { t } = useI18n()
@@ -78,9 +79,10 @@ export function SchemaSidebar({ connections }: Props) {
 
   const activeConn = connections.find((c) => c.id === activeConnectionId)
 
+  const activeDatabase = useEditorStore((s) => s.activeDatabase)
+
   const { data: schema, isLoading, error, refetch } = useQuery({
-    queryKey: ['schema', activeConnectionId],
-    queryFn: () => connectionsApi.schema(activeConnectionId!),
+    ...schemaQuery(activeConnectionId, activeDatabase),
     enabled: !!activeConnectionId,
     staleTime: 5 * 60 * 1000,
     refetchOnWindowFocus: 'always',
@@ -145,9 +147,9 @@ export function SchemaSidebar({ connections }: Props) {
                   >
                     <span
                       className="w-2 h-2 rounded-full flex-shrink-0"
-                      style={{ backgroundColor: conn.color ?? '#71717A' }}
+                      style={{ backgroundColor: lookHex(conn.color) ?? '#71717A' }}
                     />
-                    <DriverIcon driver={conn.driver} environment={conn.environment} />
+                    <ConnectionGlyph conn={conn} />
                     <span className="truncate flex-1 text-[13px]">{conn.name}</span>
                     <span
                       onClick={(e) => {

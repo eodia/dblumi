@@ -16,6 +16,8 @@ dblumi inclut un assistant IA capable de generer, expliquer et optimiser les req
 
 Utilisez votre propre cle API — ou fonctionnez entierement hors-ligne avec un modele local. dblumi ne fait jamais transiter vos requetes par un proxy.
 
+Le copilote s’ouvre par **Demander au copilot**, en haut à droite de la barre de titre, ou avec <kbd>Ctrl</kbd>+<kbd>J</kbd> (<kbd>⌘</kbd>+<kbd>J</kbd> sur macOS) depuis n’importe quelle page.
+
 ## Ce que le copilote peut faire
 
 - **Generer du SQL** a partir d'une description en langage naturel
@@ -26,9 +28,54 @@ Utilisez votre propre cle API — ou fonctionnez entierement hors-ligne avec un 
 
 ![Le Copilot IA genere une requete SQL a partir d'une description en langage naturel](/dblumi/images/feature-ai.png)
 
+## Corriger une erreur
+
+Quand une requête échoue, le panneau des résultats propose **Corriger** à côté de **Expliquer avec Copilot**. Le serveur envoie au modèle l’instruction en échec, le message d’erreur, le dialecte de la base et la structure des tables que nomme l’instruction (colonnes, types, index, clés étrangères — les autres tables par leur nom seulement), et lui demande l’instruction corrigée avec une explication d’une phrase. Aucune ligne de données n’est envoyée.
+
+La correction s’ouvre sous forme de différence (en rouge ce qui a été exécuté, en vert la correction) :
+
+- **Appliquer** remplace dans l’éditeur l’instruction exécutée — la sélection ou l’instruction si vous n’avez exécuté qu’une partie du texte, sinon tout le texte. `Ctrl+Z` l’annule.
+- **Appliquer et exécuter** exécute en plus l’instruction corrigée.
+- **Annuler** laisse l’éditeur tel quel.
+
+## Expliquer une requête
+
+**Expliquer** dans la barre d’outils de l’éditeur, **Expliquer avec Copilot** dans le menu du clic droit de l’éditeur, ou `Ctrl+Maj+E` (`⇧⌘E` sur macOS) : le copilote explique la sélection, ou l’instruction sous le curseur quand rien n’est sélectionné. L’explication s’affiche au fil de l’eau dans un panneau latéral, dans la langue de l’interface : ce que fait la requête en bref, étape par étape, puis les points d’attention (performances, gestion des `NULL`, index qui aideraient). Comme pour une correction, seuls le SQL et la structure du schéma sont envoyés.
+
+Corriger et expliquer demandent un fournisseur d’IA (les boutons sont masqués sinon), respectent les droits d’accès à la connexion et comptent dans le même quota horaire que le copilote.
+
 ## Connaissance du contexte
 
 Le copilote connait votre requete actuelle, la table active et le schema de votre base de donnees — ses suggestions sont donc pertinentes pour votre modele de donnees reel.
+
+## Pieces jointes
+
+Joignez des fichiers a votre message avec le trombone, en les glissant sur le champ, ou en collant une capture d'ecran : PDF, classeur Excel (`.xlsx`), document Word ou PowerPoint, texte, CSV, JSON, SQL… et images. Le serveur en lit le texte (un CSV par feuille pour un classeur) ; une image est donnee telle quelle au modele, qui doit savoir lire les images.
+
+Cinq fichiers au plus par message, 10 Mo chacun (5 Mo pour une image), 20 Mo en tout. Le texte lu dans un fichier est enregistre avec la conversation (20 000 caracteres au plus par fichier, 60 000 par message) : le modele le relit aux tours suivants. Une image n'est pas enregistree, seul son nom l'est.
+
+## Historique des conversations
+
+Les conversations sont enregistrees sur le serveur, pour vous seul. L'en-tete du copilote propose :
+
+- **Nouvelle conversation** (icone crayon) : vide le panneau ; votre prochain message ouvre une nouvelle conversation enregistree.
+- **Historique** (icone horloge) : vos conversations passees, les plus recentes d'abord, groupees par jour (aujourd'hui, hier, 7 et 30 derniers jours, plus ancien), avec leur connexion et leur base. Cherchez dans leurs titres et leurs messages, cliquez sur l'une pour la rouvrir — sur sa connexion si elle vous est encore accessible — et poursuivez : le modele relit la conversation enregistree, pas ce que garde le navigateur. Renommez-la avec le crayon (ou un double-clic), supprimez-la avec la corbeille, ou supprimez-les toutes.
+
+Une conversation prend pour titre sa premiere question. La conversation ouverte reste la meme quand vous fermez puis rouvrez le panneau, et apres un rechargement de la page. Les reponses en erreur sont gardees avec leur erreur mais ne sont pas renvoyees au modele. Supprimer une connexion garde ses conversations.
+
+## A la voix
+
+Dans Chrome et Edge, le micro du champ dicte la question : elle part des que vous cessez de parler, et la reponse est lue a voix haute. La dictee passe par la reconnaissance vocale du navigateur (Chrome et Edge envoient le son au service de leur editeur) ; Firefox n'en a pas, le micro n'y est pas propose.
+
+Le bouton Arreter interrompt une reponse en cours.
+
+## Generateur de donnees de test
+
+Clic droit sur une table dans l'explorateur › **Generer des donnees de test…** : choisissez un nombre de lignes (jusqu'a 1 000) et, quand une IA est configuree, decrivez ce que vous voulez en langage courant (*clients francais, e-mails realistes, dates en 2024*). Le serveur envoie au modele les colonnes de la table, leurs types, les cles primaires et uniques, les cles etrangeres avec des valeurs existantes des colonnes referencees, et quelques lignes existantes (textes raccourcis) ; il demande les lignes en JSON, par lots de 25.
+
+Les lignes sont verifiees avant de vous etre montrees : valeurs converties dans le type des colonnes (nombres, booleens, dates `AAAA-MM-JJ` / `AAAA-MM-JJ HH:MM:SS`), cles etrangeres remplacees par des valeurs existantes quand le modele en invente, valeurs de cles uniques ou primaires deja prises regenerees, colonnes auto-incrementees / identity laissees a la base. Les lignes que le modele ne fournit pas sont completees par des valeurs aleatoires, et la fenetre l'indique.
+
+L'apercu montre les 200 premieres lignes. **Inserer** les ajoute dans une transaction (tout ou rien ; il faut le droit **Générer des données** et l’écriture sur la table), **Ouvrir le script** place les `INSERT` dans un nouvel onglet de l'editeur. Sans IA (`AI_PROVIDER=none`), la meme fenetre genere des valeurs aleatoires d'apres le nom et le type des colonnes. MongoDB et Redis ne sont pas pris en charge.
 
 ## Configuration
 

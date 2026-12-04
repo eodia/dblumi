@@ -21,6 +21,10 @@ dblumi_docs = { workspace = true }
 dblumi_copilot = { workspace = true }
 dblumi_transfer = { workspace = true }
 dblumi_dbusers = { workspace = true }
+dblumi_compare = { workspace = true }
+dblumi_tasks = { workspace = true }
+dblumi_api = { workspace = true }
+dblumi_mcp = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }

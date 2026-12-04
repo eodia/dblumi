@@ -92,6 +92,104 @@
       "when": 1790363853563,
       "tag": "0012_connection_options",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796150000000,
+      "tag": "0013_saved_query_database",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796160000000,
+      "tag": "0014_connection_folders",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1796500000000,
+      "tag": "0015_connection_icon",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1797000000000,
+      "tag": "0016_connection_ssh",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1797000100000,
+      "tag": "0017_query_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1797000200000,
+      "tag": "0018_copilot_conversations",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1797000300000,
+      "tag": "0019_scheduled_tasks",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1797000400000,
+      "tag": "0020_table_looks",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1797000500000,
+      "tag": "0021_permissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1797000600000,
+      "tag": "0022_shared_folders",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1797000700000,
+      "tag": "0023_api_client",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1797000800000,
+      "tag": "0024_api_tokens",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1797000900000,
+      "tag": "0025_api_datasets",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1797001000000,
+      "tag": "0026_api_personal_vars",
+      "breakpoints": true
     }
   ]
 }

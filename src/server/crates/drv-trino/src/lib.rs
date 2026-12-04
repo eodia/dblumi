@@ -182,6 +182,7 @@ impl TrinoPool {
                 columns: vec![],
                 indexes: vec![],
                 foreign_keys: vec![],
+                schema: None,
             };
             match index.get(&name) {
                 Some(&i) => items[i] = item,

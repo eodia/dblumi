@@ -11,6 +11,18 @@ export class ApiError extends Error {
   }
 }
 
+let onUnauthorized: (() => void) | null = null
+
+/** Called when a request is refused for an expired or revoked session. */
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  onUnauthorized = handler
+}
+
+// The /auth routes answer 401 for wrong credentials too, not only for a lost session.
+function unauthorized(status: number, path: string) {
+  if (status === 401 && !path.startsWith('/auth/')) onUnauthorized?.()
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const init: RequestInit = {
     method,
@@ -22,6 +34,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   const res = await fetch(`${BASE}${path}`, init)
 
+  unauthorized(res.status, path)
   if (res.status === 204) return undefined as T
 
   const data = await res.json()
@@ -55,6 +68,7 @@ export async function* readSSE(
 
   // Non-2xx → yield a special __http event so caller can handle
   if (!res.ok) {
+    unauthorized(res.status, path)
     // A proxy in front of the API may answer with an HTML error page.
     const data = await res.json().catch(() => ({ message: `${res.status} ${res.statusText}` }))
     yield { event: '__http', data: { status: res.status, body: data } }

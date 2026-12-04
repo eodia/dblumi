@@ -1,39 +1,54 @@
-import { useState } from 'react'
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { useQueryClient, useMutation, useQuery } from '@tanstack/react-query'
 import {
   Dialog,
   DialogContent,
-  DialogHeader,
+  DialogDescription,
   DialogTitle,
-  DialogFooter,
 } from '@/components/ui/dialog'
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+} from '@/components/ui/sidebar'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
-import { CheckCircle, XCircle, Loader2, Link2, FormInput, Copy, Check } from 'lucide-react'
-import { DriverIcon } from '@/components/ui/driver-icon'
+import { CheckCircle, XCircle, Loader2, Link2, FormInput, Copy, Check, ChevronRight, Upload } from 'lucide-react'
+import { ConnectionGlyph, DriverIcon } from '@/components/ui/driver-icon'
+import { IconPicker } from '@/components/ui/look'
 import { ComboboxChips } from '@/components/ui/combobox-chips'
 import { connectionsApi, type Connection, type CreateConnectionInput, type DbDriver } from '@/api/connections'
 import { sharingApi } from '@/api/sharing'
 import { useAuthStore } from '@/stores/auth.store'
+import { canManageConnection } from '@/lib/permissions'
 import { useI18n, type TranslationKey } from '@/i18n'
-import { DEFAULT_PORTS, DRIVER_LABELS } from '@/lib/drivers'
+import { DEFAULT_PORTS, DRIVER_LABELS, supportsSsh } from '@/lib/drivers'
+import { SshSection, initialSshForm, sshPayload } from './SshSection'
 import { cn, copyText } from '@/lib/utils'
+import { ApiCollectionForm } from '@/components/api/ApiCollectionDialog'
+import { ImportPanel } from '@/components/api/ImportDialog'
+import { Tip } from '@/components/ui/tooltip'
 
 type Props = {
   open: boolean
   onClose: () => void
-  editing: Connection | undefined
+  editing: Connection | null | undefined
+  initialSection?: ConnectionSection | undefined
 }
 
-const COLORS = ['#41cd2a', '#3b82f6', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6']
 
-const ENVIRONMENTS = ['prod', 'staging', 'dev', 'local'] as const
+export const ENVIRONMENTS = ['prod', 'staging', 'dev', 'local'] as const
 
-function envBadgeStyle(env: string): string {
+export function envBadgeStyle(env: string): string {
   switch (env.toLowerCase()) {
     case 'prod': return 'bg-destructive/15 text-destructive border-destructive/30'
     case 'staging': return 'bg-warning/15 text-warning border-warning/30'
@@ -185,27 +200,143 @@ function parseConnectionString(raw: string): Partial<CreateConnectionInput> | nu
   }
 }
 
-export function ConnectionModal({ open, onClose, editing }: Props) {
+/** Which form the connection dialog shows: a database driver, an API collection (`http`) or an import. */
+export type ConnectionSection = DbDriver | 'import'
+
+/**
+ * The connection dialog: a sidebar of connection kinds (database drivers, API collection,
+ * import) and the form of the selected one. Editing keeps to the kind of the edited connection.
+ */
+export function ConnectionModal({ open, onClose, editing, initialSection }: Props) {
+  const { t } = useI18n()
+  const startSection = (): ConnectionSection => editing?.driver ?? initialSection ?? 'postgresql'
+  const [section, setSection] = useState<ConnectionSection>(startSection)
+  const [wasOpen, setWasOpen] = useState(open)
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    if (open) setSection(startSection())
+  }
+  const editingApi = editing?.driver === 'http'
+  const showDb = !editing || !editingApi
+  const showApi = !editing || editingApi
+  const label = section === 'import' ? t('api.importCollection') : section === 'http' ? t('api.coll.item') : DRIVER_LABELS[section]
+  const title = editing ? (editingApi ? t('api.coll.titleEdit') : t('conn.titleEdit')) : t('conn.titleNew')
+
+  const item = (key: ConnectionSection, icon: ReactNode, text: string) => (
+    <SidebarMenuItem key={key}>
+      <SidebarMenuButton size="sm" isActive={section === key} onClick={() => setSection(key)} className="gap-2 text-xs">
+        {icon}
+        <span>{text}</span>
+      </SidebarMenuButton>
+    </SidebarMenuItem>
+  )
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="flex h-[min(640px,90vh)] flex-col gap-0 overflow-hidden border-border-subtle bg-card p-0 sm:max-w-[820px]">
+        <DialogDescription className="sr-only">{t('conn.dialogHint')}</DialogDescription>
+        <SidebarProvider className="h-full min-h-0 items-stretch" style={{ '--sidebar-width': '13rem' } as CSSProperties}>
+          <Sidebar collapsible="none" className="border-r border-border-subtle">
+            <SidebarContent>
+              {showDb && (
+                <SidebarGroup>
+                  <SidebarGroupLabel>{t('conn.sectionDatabases')}</SidebarGroupLabel>
+                  <SidebarGroupContent>
+                    <SidebarMenu>
+                      {DRIVERS.map((d) => item(d, <DriverIcon driver={d} className="h-3.5 w-3.5" />, DRIVER_LABELS[d]))}
+                    </SidebarMenu>
+                  </SidebarGroupContent>
+                </SidebarGroup>
+              )}
+              {showApi && (
+                <SidebarGroup>
+                  <SidebarGroupLabel>{t('conn.sectionApi')}</SidebarGroupLabel>
+                  <SidebarGroupContent>
+                    <SidebarMenu>
+                      {item('http', <DriverIcon driver="http" className="h-3.5 w-3.5" />, t('api.coll.item'))}
+                      {!editing && item('import', <Upload className="h-3.5 w-3.5" />, t('api.importCollection'))}
+                    </SidebarMenu>
+                  </SidebarGroupContent>
+                </SidebarGroup>
+              )}
+            </SidebarContent>
+          </Sidebar>
+          <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            <header className="flex h-12 shrink-0 items-center gap-1.5 border-b border-border-subtle pl-5 pr-12">
+              <DialogTitle className="text-sm font-medium text-muted-foreground">{title}</DialogTitle>
+              <ChevronRight className="h-3.5 w-3.5 text-text-muted" />
+              <span className="truncate text-sm font-medium text-foreground">{label}</span>
+            </header>
+            {section === 'import' ? (
+              <ImportPanel collectionId={null} onDone={onClose} />
+            ) : section === 'http' ? (
+              <ApiCollectionForm editing={editingApi ? editing : null} onClose={onClose} />
+            ) : (
+              <DbConnectionForm editing={editingApi ? undefined : editing ?? undefined} onClose={onClose} driver={section} onDriverChange={setSection} />
+            )}
+          </main>
+        </SidebarProvider>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/** The fields a driver switch resets: its default port, and Snowflake's TLS and account host. */
+function withDriver(f: CreateConnectionInput, d: DbDriver): CreateConnectionInput {
+  const next: CreateConnectionInput = { ...f, driver: d }
+  const port = DEFAULT_PORTS[d]
+  if (port !== undefined) next.port = port
+  // Snowflake always uses TLS and is reached by account, never localhost:
+  // neither setting must stick when switching to or from it.
+  if (d === 'snowflake') {
+    next.ssl = true
+    if (f.host === 'localhost') next.host = ''
+  } else if (f.driver === 'snowflake') {
+    next.ssl = false
+    if (!f.host) next.host = 'localhost'
+  }
+  return next
+}
+
+function DbConnectionForm({ onClose, editing, driver, onDriverChange }: {
+  onClose: () => void
+  editing: Connection | undefined
+  driver: DbDriver
+  onDriverChange: (d: DbDriver) => void
+}) {
   const qc = useQueryClient()
   const { t } = useI18n()
 
   const { user } = useAuthStore()
-  const isAdmin = user?.role === 'admin'
+  // Owner (a new connection is the user's own), administrator or `manage_connections`: may share.
+  const canShare = !editing || canManageConnection(user, editing)
 
   const [form, setForm] = useState<CreateConnectionInput>({
     name: editing?.name ?? '',
-    driver: editing?.driver ?? 'postgresql',
+    driver: editing?.driver ?? driver,
     host: editing?.host ?? 'localhost',
-    port: editing?.port ?? DEFAULT_PORTS[editing?.driver ?? 'postgresql'] ?? 5432,
+    port: editing?.port ?? DEFAULT_PORTS[editing?.driver ?? driver] ?? 5432,
     database: editing?.database ?? '',
     username: editing?.username ?? '',
     password: '',
     filePath: editing?.filePath ?? '',
     ssl: editing?.ssl ?? false,
     options: editing?.options ?? {},
-    color: editing?.color ?? COLORS[0] ?? '#41cd2a',
+    color: editing?.color ?? null,
+    icon: editing?.icon ?? null,
     environment: editing?.environment ?? '',
   })
+
+  const [ssh, setSsh] = useState(() => initialSshForm(editing))
+  const sshSupported = supportsSsh(form.driver, form.host)
+
+  // The sidebar picks the driver; a pasted connection string may change it too.
+  useEffect(() => {
+    setForm((f) => (f.driver === driver ? f : withDriver(f, driver)))
+  }, [driver])
+  useEffect(() => {
+    onDriverChange(form.driver)
+  }, [form.driver, onDriverChange])
 
   const [shareGroupIds, setShareGroupIds] = useState<string[]>([])
   const [shareUserIds, setShareUserIds] = useState<string[]>([])
@@ -214,7 +345,7 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
   const { data: groupsData } = useQuery({
     queryKey: ['sharing', 'groups'],
     queryFn: sharingApi.groups,
-    enabled: isAdmin,
+    enabled: canShare,
     staleTime: 60_000,
   })
   const availableGroups = groupsData?.groups ?? []
@@ -222,7 +353,7 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
   const { data: usersData } = useQuery({
     queryKey: ['sharing', 'users'],
     queryFn: sharingApi.users,
-    enabled: isAdmin,
+    enabled: canShare,
     staleTime: 60_000,
   })
   const availableUsers = usersData?.users ?? []
@@ -231,7 +362,7 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
   const { data: connSharesData } = useQuery({
     queryKey: ['connection-shares', editing?.id],
     queryFn: () => connectionsApi.getConnectionShares(editing!.id),
-    enabled: !!editing?.id && isAdmin,
+    enabled: !!editing?.id && canShare,
   })
   const [sharesSynced, setSharesSynced] = useState(false)
   if (connSharesData && !sharesSynced) {
@@ -323,7 +454,6 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
         ...merged,
         // A MongoDB URI host is named after its (first) cluster host, not the whole URI.
         name: f.name || `${(parsed.host ?? 'localhost').replace(/^mongodb(\+srv)?:\/\//i, '').split(/[/?,]/)[0]}/${parsed.database ?? ''}`,
-        color: f.color ?? '#41cd2a',
       }
     })
   }
@@ -345,15 +475,18 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
         ...(form.driver === 'snowflake'
           ? { options: filledOptions(form.options) }
           : editing?.options ? { options: null } : {}),
-        ...(form.color ? { color: form.color } : {}),
+        // Editing sends them even empty: null clears them.
+        ...(editing || form.color ? { color: form.color ?? null } : {}),
+        ...(editing || form.icon ? { icon: form.icon ?? null } : {}),
         ...(form.environment ? { environment: form.environment } : {}),
+        ...sshPayload(ssh, sshSupported, editing),
       }
       const result = editing
         ? await connectionsApi.update(editing.id, payload)
         : await connectionsApi.create(payload)
       // Save share assignments if admin — once the current ones are known: saving
       // before they loaded used to send empty lists and remove every share.
-      if (isAdmin && (!editing || sharesSynced)) {
+      if (canShare && (!editing || sharesSynced)) {
         const connId = editing?.id ?? result.connection.id
         await connectionsApi.setConnectionShares(connId, shareGroupIds, shareUserIds)
       }
@@ -383,6 +516,7 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
             ...(form.password ? { password: form.password } : {}),
             ...(form.driver === 'snowflake' ? { options: filledOptions(form.options) } : {}),
             ssl: form.ssl,
+            ...sshPayload(ssh, sshSupported),
           })
       setTestResult({ ok: r.ok, msg: r.ok ? `OK — ${r.latencyMs}ms` : (r.error ?? t('conn.testFail')) })
     } catch (err) {
@@ -394,21 +528,14 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
   }
 
   return (
-    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md bg-card border-border-subtle">
-        <DialogHeader>
-          <DialogTitle className="text-base">
-            {editing ? t('conn.titleEdit') : t('conn.titleNew')}
-          </DialogTitle>
-        </DialogHeader>
-
         <form
           onSubmit={(e) => {
             e.preventDefault()
             mutation.mutate()
           }}
-          className="space-y-4"
+          className="flex min-h-0 flex-1 flex-col"
         >
+          <div className="flex-1 space-y-4 overflow-y-auto p-5">
           {/* ── Mode toggle (create only) ────────── */}
           {!editing && (
             <Tabs defaultValue="string">
@@ -460,12 +587,25 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
           {/* Name (always visible) */}
           <div className="space-y-1.5">
             <Label>{t('conn.name')}</Label>
-            <Input
-              value={form.name}
-              onChange={(e) => set('name', e.target.value)}
-              required
-              placeholder={t('conn.namePlaceholder')}
-            />
+            <div className="flex items-center gap-2">
+              <IconPicker
+                value={form.icon}
+                onChange={(icon) => set('icon', icon)}
+                color={form.color}
+                onColorChange={(c) => set('color', c)}
+                trigger={
+                  <Tip label={t('conn.look')}><Button type="button" variant="outline" size="icon" className="h-9 w-9 flex-shrink-0" aria-label={t('conn.look')}>
+                    <ConnectionGlyph conn={{ driver: form.driver, environment: form.environment || null, icon: form.icon ?? null, color: form.color ?? null }} />
+                  </Button></Tip>
+                }
+              />
+              <Input
+                value={form.name}
+                onChange={(e) => set('name', e.target.value)}
+                required
+                placeholder={t('conn.namePlaceholder')}
+              />
+            </div>
           </div>
 
           {/* Environment */}
@@ -507,7 +647,7 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
           </div>
 
           {/* Visibility */}
-          {isAdmin && (
+          {canShare && (
             <div className="space-y-1.5">
               <Label className="text-xs">{t('admin.connGroups')}</Label>
               <ComboboxChips
@@ -522,43 +662,26 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
                 }}
                 placeholder={t('admin.addMembers')}
               />
+              <p className="text-[11px] text-text-muted">{t('conn.shareHint')}</p>
             </div>
           )}
 
-          {/* SSL + Color dots */}
-          <div className="flex items-center justify-between">
+          {/* SSL */}
+          {form.driver !== 'sqlite' && (
             <div className="flex items-center gap-2">
-              {form.driver !== 'sqlite' && (
-                <>
-                  <Switch
-                    id="ssl-toggle"
-                    checked={form.ssl}
-                    onCheckedChange={(checked) => set('ssl', checked)}
-                  />
-                  <Label htmlFor="ssl-toggle" className="text-sm text-muted-foreground cursor-pointer">
-                    SSL
-                  </Label>
-                </>
-              )}
+              <Switch
+                id="ssl-toggle"
+                checked={form.ssl}
+                onCheckedChange={(checked) => set('ssl', checked)}
+              />
+              <Label htmlFor="ssl-toggle" className="text-sm text-muted-foreground cursor-pointer">
+                SSL
+              </Label>
             </div>
+          )}
 
-            <div className="flex gap-1.5">
-              {COLORS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  onClick={() => set('color', c)}
-                  className={cn(
-                    'w-4 h-4 rounded-full transition-all',
-                    form.color === c
-                      ? 'scale-125 ring-2 ring-white/30'
-                      : 'opacity-50 hover:opacity-100',
-                  )}
-                  style={{ backgroundColor: c }}
-                />
-              ))}
-            </div>
-          </div>
+          {/* SSH tunnel */}
+          {sshSupported && <SshSection value={ssh} onChange={setSsh} editing={editing} t={t} />}
 
           {/* Test result */}
           {testResult && (
@@ -578,10 +701,9 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
           {mutation.error && (
             <p className="text-xs text-destructive">{(mutation.error as Error).message}</p>
           )}
+          </div>
 
-          <Separator />
-
-          <DialogFooter className="flex-row justify-between sm:justify-between">
+          <div className="flex items-center justify-between gap-2 border-t border-border-subtle px-5 py-3">
             <div className="flex gap-1">
               <Button type="button" variant="ghost" size="sm" onClick={handleTest} disabled={testing || (form.driver === 'sqlite' ? !form.filePath : !form.host)}>
                 {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -603,10 +725,8 @@ export function ConnectionModal({ open, onClose, editing }: Props) {
                 {editing ? t('conn.save') : t('conn.create')}
               </Button>
             </div>
-          </DialogFooter>
+          </div>
         </form>
-      </DialogContent>
-    </Dialog>
   )
 }
 
@@ -654,46 +774,6 @@ function ManualFields({
 
   return (
     <>
-      {/* Driver picker — 9 drivers in a ~400px dialog: two rows, icon over label.
-          The 1px gaps over a border-coloured background draw the separators. */}
-      <div className="space-y-1.5">
-        <Label>{t('conn.parsedDriver')}</Label>
-        <div className="grid w-full grid-cols-5 gap-px rounded-md border border-border-strong overflow-hidden bg-border-strong">
-          {DRIVERS.map((d) => (
-            <button
-              key={d}
-              type="button"
-              onClick={() => {
-                set('driver', d)
-                const port = DEFAULT_PORTS[d]
-                if (port !== undefined) set('port', port)
-                // Snowflake always uses TLS and is reached by account, never localhost:
-                // neither setting must stick when switching to or from it.
-                if (d === 'snowflake') {
-                  set('ssl', true)
-                  if (form.host === 'localhost') set('host', '')
-                } else if (form.driver === 'snowflake') {
-                  set('ssl', false)
-                  if (!form.host) set('host', 'localhost')
-                }
-              }}
-              className={cn(
-                'flex flex-col items-center justify-center gap-0.5 px-1 py-1.5 min-w-0 text-[10px] font-medium leading-none transition-colors',
-                form.driver === d
-                  ? 'bg-surface-overlay text-foreground'
-                  : 'bg-card text-muted-foreground hover:text-foreground hover:bg-surface-raised',
-              )}
-            >
-              <DriverIcon driver={d} className="h-3.5 w-3.5" />
-              <span className="w-full truncate text-center">
-                {DRIVER_LABELS[d]}
-              </span>
-            </button>
-          ))}
-          {DRIVERS.length % 5 !== 0 && <div className="bg-card" style={{ gridColumn: `span ${5 - (DRIVERS.length % 5)}` }} />}
-        </div>
-      </div>
-
       {isSQLite ? (
         /* SQLite — file path only */
         <div className="space-y-1.5">

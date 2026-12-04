@@ -8,9 +8,14 @@ import { StatsCards } from './StatsCards'
 import { ActivityCard } from './ActivityCard'
 import { QuickAccessCard } from './QuickAccessCard'
 import { ErdDiagram } from './ErdDiagram'
-import { Server, RefreshCw, Users, Database } from 'lucide-react'
+import { Supervision } from './Supervision'
+import { Server, RefreshCw, Users, Database, ChevronRight, LayoutDashboard, Activity } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { driverCaps } from '@/lib/drivers'
+import { driverCaps, DRIVER_LABELS } from '@/lib/drivers'
+import { canManageConnection } from '@/lib/permissions'
+import { useAuthStore } from '@/stores/auth.store'
+import { hasDatabaseLevel } from '@/components/explorer/deep-index'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipTrigger, TooltipProvider } from '@/components/ui/tooltip'
 import { DriverIcon, envBadgeClass } from '@/components/ui/driver-icon'
 import { dbUsersApi } from '@/api/db-users'
@@ -27,9 +32,10 @@ function ConnectionStatusBar({ connectionId, driver }: { connectionId: string; d
   const [latency, setLatency] = useState<number | null>(null)
   const [usersOpen, setUsersOpen] = useState(false)
 
+  const activeDatabase = useEditorStore((s) => s.activeDatabase)
   const { data: stats } = useQuery({
-    queryKey: ['dbstats', connectionId],
-    queryFn: () => connectionsApi.stats(connectionId),
+    queryKey: ['dbstats', connectionId, activeDatabase ?? ''],
+    queryFn: () => connectionsApi.stats(connectionId, activeDatabase),
     staleTime: 5 * 60_000,
     retry: 1,
   })
@@ -123,6 +129,9 @@ function ConnectionStatusBar({ connectionId, driver }: { connectionId: string; d
 export function OverviewPage({ onNavigate }: Props) {
   const { t } = useI18n()
   const activeConnectionId = useEditorStore((s) => s.activeConnectionId)
+  const activeDatabase = useEditorStore((s) => s.activeDatabase)
+  const user = useAuthStore((s) => s.user)
+  const [tab, setTab] = useState<'overview' | 'supervision'>('overview')
 
   const { data: connList } = useQuery({
     queryKey: ['connections'],
@@ -141,35 +150,71 @@ export function OverviewPage({ onNavigate }: Props) {
     )
   }
 
+  const database = activeDatabase ?? activeConn?.database ?? null
+  const host = activeConn?.driver === 'sqlite' ? activeConn.filePath : activeConn?.host
+
   return (
     <div className="h-full overflow-auto p-6 space-y-4">
-      {/* Title */}
+      {/* Title: connection › database */}
       <div className="flex items-center gap-3 px-1">
         {activeConn && (
           <DriverIcon driver={activeConn.driver} environment={activeConn.environment} />
         )}
         <div className="flex items-center gap-2 min-w-0">
           <h1 className="text-lg font-semibold truncate">{activeConn?.name ?? '—'}</h1>
+          {database && (<>
+            <ChevronRight className="h-4 w-4 flex-shrink-0 text-muted-foreground" />
+            <span className="flex min-w-0 items-center gap-1.5 text-lg font-mono">
+              <Database className="h-4 w-4 flex-shrink-0 text-primary/80" />
+              <span className="truncate">{database}</span>
+            </span>
+          </>)}
           {activeConn?.environment && (
             <span className={cn('px-1.5 py-px rounded text-[10px] font-bold uppercase tracking-widest border leading-none flex-shrink-0', envBadgeClass(activeConn.environment))}>
               {activeConn.environment}
             </span>
           )}
         </div>
-        {activeConn && (
-          <span className="text-xs text-muted-foreground ml-auto flex-shrink-0">
-            {activeConn.database}@{activeConn.host}
-          </span>
+        {host && (
+          <span className="text-xs text-muted-foreground ml-auto flex-shrink-0 truncate">{host}</span>
         )}
       </div>
 
-      <ConnectionStatusBar connectionId={activeConnectionId} driver={activeConn?.driver} />
-      <StatsCards connectionId={activeConnectionId} />
-      <div className="grid grid-cols-2 gap-3">
-        <QuickAccessCard connectionId={activeConnectionId} environment={activeConn?.environment ?? null} onNavigate={onNavigate} />
-        <ActivityCard connectionId={activeConnectionId} environment={activeConn?.environment ?? null} onNavigate={onNavigate} />
-      </div>
-      <ErdDiagram connectionId={activeConnectionId} onNavigate={onNavigate} />
+      <Tabs value={tab} onValueChange={(v) => setTab(v as 'overview' | 'supervision')}>
+        <TabsList className="h-8">
+          <TabsTrigger value="overview" className="gap-1.5 px-3 py-1 text-xs">
+            <LayoutDashboard className="h-3.5 w-3.5" />
+            {t('overview.tabOverview')}
+          </TabsTrigger>
+          <TabsTrigger value="supervision" className="gap-1.5 px-3 py-1 text-xs">
+            <Activity className="h-3.5 w-3.5" />
+            {t('overview.tabSupervision')}
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent value="overview" className="mt-4 space-y-4">
+          <ConnectionStatusBar connectionId={activeConnectionId} driver={activeConn?.driver} />
+          <StatsCards connectionId={activeConnectionId} />
+          <div className="grid grid-cols-2 gap-3">
+            <QuickAccessCard connectionId={activeConnectionId} environment={activeConn?.environment ?? null} onNavigate={onNavigate} />
+            <ActivityCard connectionId={activeConnectionId} environment={activeConn?.environment ?? null} onNavigate={onNavigate} />
+          </div>
+          <ErdDiagram connectionId={activeConnectionId} onNavigate={onNavigate} />
+        </TabsContent>
+        <TabsContent value="supervision" className="mt-4">
+          {/* Mounted only while shown: its auto-refresh stops with the tab. */}
+          {tab === 'supervision' && (
+            <Supervision
+              key={`${activeConnectionId}:${database ?? ''}`}
+              connectionId={activeConnectionId}
+              database={activeDatabase}
+              driverLabel={activeConn ? DRIVER_LABELS[activeConn.driver] : ''}
+              withDatabases={activeConn ? hasDatabaseLevel(activeConn) : false}
+              canManage={!!activeConn && canManageConnection(user, activeConn)}
+              onNavigate={onNavigate}
+            />
+          )}
+        </TabsContent>
+      </Tabs>
     </div>
   )
 }

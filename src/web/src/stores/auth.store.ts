@@ -1,9 +1,14 @@
 import { create } from 'zustand'
 import { authApi, type User } from '../api/auth'
+import { ApiError, setUnauthorizedHandler } from '../api/client'
 
 type AuthState = {
   user: User | null
   hydrated: boolean
+  /** The session ended on its own (inactivity, revoked token): the login page says so. */
+  sessionExpired: boolean
+  /** Asks the server whether the session is still alive, back on the tab. */
+  checkSession: () => Promise<void>
   hydrate: () => Promise<void>
   login: (email: string, password: string) => Promise<void>
   register: (name: string, email: string, password: string, language?: string) => Promise<void>
@@ -15,6 +20,16 @@ type AuthState = {
 export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   hydrated: false,
+  sessionExpired: false,
+
+  checkSession: async () => {
+    if (!get().user) return
+    try {
+      await authApi.me()
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) expire()
+    }
+  },
 
   hydrate: async () => {
     try {
@@ -27,7 +42,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   login: async (email, password) => {
     const { user } = await authApi.login({ email, password })
-    set({ user })
+    set({ user, sessionExpired: false })
   },
 
   register: async (name, email, password, language) => {
@@ -52,3 +67,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     await authApi.changePassword(currentPassword, newPassword)
   },
 }))
+
+function expire() {
+  if (useAuthStore.getState().user) useAuthStore.setState({ user: null, sessionExpired: true })
+}
+
+setUnauthorizedHandler(expire)

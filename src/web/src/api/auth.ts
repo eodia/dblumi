@@ -1,10 +1,15 @@
 import { api } from './client'
+import type { GroupKind, Right } from './permissions'
 
 export type User = {
   id: string
   email: string
   name: string
-  role: 'admin' | 'editor' | 'viewer'
+  isAdmin: boolean
+  /** Every admin right the user holds through their groups (all of them for an admin). */
+  rights: Right[]
+  /** Always includes `Tous` (`grp-all`). */
+  groups: Array<{ id: string; name: string; kind: GroupKind }>
   avatarUrl: string | null
   language: string
   createdAt: string

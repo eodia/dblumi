@@ -19,6 +19,8 @@ pub enum DbDriver {
     Mssql,
     Snowflake,
     Redis,
+    /// An API collection (the HTTP client), not a database.
+    Http,
 }
 
 /// What the API can do per driver (`DRIVER_SUPPORT`). Routes check this table
@@ -34,7 +36,7 @@ pub struct DriverSupport {
 
 impl DbDriver {
     /// `DB_DRIVERS`, in the Node order.
-    pub const ALL: [DbDriver; 9] = [
+    pub const ALL: [DbDriver; 10] = [
         DbDriver::Postgresql,
         DbDriver::Mysql,
         DbDriver::Oracle,
@@ -44,6 +46,7 @@ impl DbDriver {
         DbDriver::Mssql,
         DbDriver::Snowflake,
         DbDriver::Redis,
+        DbDriver::Http,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -57,6 +60,7 @@ impl DbDriver {
             DbDriver::Mssql => "mssql",
             DbDriver::Snowflake => "snowflake",
             DbDriver::Redis => "redis",
+            DbDriver::Http => "http",
         }
     }
 
@@ -76,6 +80,7 @@ impl DbDriver {
             DbDriver::Mssql => "SQL Server",
             DbDriver::Snowflake => "Snowflake",
             DbDriver::Redis => "Redis",
+            DbDriver::Http => "API HTTP",
         }
     }
 
@@ -93,7 +98,7 @@ impl DbDriver {
             DbDriver::Oracle => s(true, true, true, false, true),
             DbDriver::Mongodb => s(false, true, false, false, false),
             DbDriver::Mssql => s(false, true, false, true, true),
-            DbDriver::Sqlite | DbDriver::Trino | DbDriver::Snowflake | DbDriver::Redis => {
+            DbDriver::Sqlite | DbDriver::Trino | DbDriver::Snowflake | DbDriver::Redis | DbDriver::Http => {
                 s(false, false, false, false, false)
             }
         }
@@ -101,7 +106,7 @@ impl DbDriver {
 
     /// `isSqlDriver`: every driver but MongoDB and Redis speaks SQL.
     pub fn is_sql(self) -> bool {
-        !matches!(self, DbDriver::Mongodb | DbDriver::Redis)
+        !matches!(self, DbDriver::Mongodb | DbDriver::Redis | DbDriver::Http)
     }
 }
 
@@ -122,10 +127,16 @@ pub fn quote_ident(driver: DbDriver, name: &str) -> String {
 }
 
 /// `quoteTable`: Trino, SQL Server and Snowflake list tables outside the
-/// default schema as `schema.table`, each part quoted on its own.
+/// default schema as `schema.table`, each part quoted on its own. PostgreSQL
+/// does too outside `public`; its table names keep any further dot.
 pub fn quote_table(driver: DbDriver, name: &str) -> String {
     if matches!(driver, DbDriver::Trino | DbDriver::Mssql | DbDriver::Snowflake) && name.contains('.') {
         return name.split('.').map(|part| quote_ident(driver, part)).collect::<Vec<_>>().join(".");
+    }
+    if driver == DbDriver::Postgresql {
+        if let Some((schema, table)) = name.split_once('.') {
+            return format!("{}.{}", quote_ident(driver, schema), quote_ident(driver, table));
+        }
     }
     quote_ident(driver, name)
 }
@@ -159,6 +170,42 @@ pub struct PoolOptions {
     pub file_path: Option<String>,
     /// Driver-specific settings (Snowflake warehouse and role).
     pub options: Option<BTreeMap<String, String>>,
+    /// Reach `host:port` through an SSH tunnel (opened by the engine, the
+    /// drivers only ever see the local end of it).
+    pub ssh: Option<SshTunnel>,
+}
+
+/// How the SSH tunnel authenticates.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SshAuth {
+    Password(String),
+    /// A private key (OpenSSH/PEM text) and its passphrase, if any.
+    Key { private_key: String, passphrase: Option<String> },
+}
+
+/// Decrypted SSH tunnel settings of a connection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SshTunnel {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: SshAuth,
+}
+
+impl std::fmt::Debug for SshTunnel {
+    /// Never prints a secret.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let auth = match self.auth {
+            SshAuth::Password(_) => "password",
+            SshAuth::Key { .. } => "key",
+        };
+        f.debug_struct("SshTunnel")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("auth", &auth)
+            .finish()
+    }
 }
 
 impl PoolOptions {
@@ -173,6 +220,7 @@ impl PoolOptions {
             ssl: false,
             file_path: None,
             options: None,
+            ssh: None,
         }
     }
 
@@ -327,10 +375,12 @@ pub struct SchemaForeignKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum SchemaItemType {
     Table,
     View,
+    /// PostgreSQL materialized views (`materialized_view`).
+    MaterializedView,
 }
 
 /// One table or view of the schema browser (`SchemaItem`).
@@ -344,6 +394,11 @@ pub struct SchemaItem {
     pub columns: Vec<SchemaColumn>,
     pub indexes: Vec<SchemaIndex>,
     pub foreign_keys: Vec<SchemaForeignKey>,
+    /// The schema of the item where the driver browses several (PostgreSQL,
+    /// SQL Server, Snowflake); its `name` is then `schema.table` outside the
+    /// default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
 }
 
 /// `DbSchema`: `{ tables, functions }`. Function rows are objects with the keys
@@ -365,7 +420,9 @@ mod tests {
         assert_eq!(quote_ident(DbDriver::Mysql, "a`b"), "`a``b`");
         assert_eq!(quote_ident(DbDriver::Mssql, "a]b"), "[a]]b]");
         assert_eq!(quote_table(DbDriver::Trino, "s.t"), "\"s\".\"t\"");
-        assert_eq!(quote_table(DbDriver::Postgresql, "s.t"), "\"s.t\"");
+        assert_eq!(quote_table(DbDriver::Postgresql, "s.t"), "\"s\".\"t\"");
+        assert_eq!(quote_table(DbDriver::Postgresql, "s.t.u"), "\"s\".\"t.u\"");
+        assert_eq!(quote_table(DbDriver::Postgresql, "t"), "\"t\"");
     }
 
     #[test]

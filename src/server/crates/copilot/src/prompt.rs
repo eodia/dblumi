@@ -134,7 +134,7 @@ fn instructions(locale: Locale, dialect: &str) -> Vec<String> {
 // ── copilot.service.ts ──
 
 /// `DIALECT_LABELS`: the human-readable dialect announced to the model.
-fn dialect_label(driver: DbDriver) -> &'static str {
+pub(crate) fn dialect_label(driver: DbDriver) -> &'static str {
     match driver {
         DbDriver::Postgresql => "PostgreSQL",
         DbDriver::Mysql => "MySQL",
@@ -145,6 +145,7 @@ fn dialect_label(driver: DbDriver) -> &'static str {
         DbDriver::Mssql => "SQL Server (T-SQL)",
         DbDriver::Snowflake => "Snowflake",
         DbDriver::Redis => "Redis (redis-cli)",
+        DbDriver::Http => "HTTP",
     }
 }
 

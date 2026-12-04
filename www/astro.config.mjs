@@ -41,9 +41,21 @@ export default defineConfig({
 						{ label: 'SQL Editor', slug: 'features/sql-editor', translations: { fr: 'Editeur SQL' } },
 						{ label: 'AI Copilot', slug: 'features/ai-copilot', translations: { fr: 'Copilot IA' } },
 						{ label: 'Saved Queries', slug: 'features/saved-queries', translations: { fr: 'Requetes sauvegardees' } },
+						{ label: 'Query Builder', slug: 'features/query-builder', translations: { fr: 'Constructeur de requetes' } },
 						{ label: 'Schema & ERD', slug: 'features/schema-erd', translations: { fr: 'Schema & ERD' } },
+						{ label: 'Schema & Data Compare', slug: 'features/compare', translations: { fr: 'Comparaison de schemas et de donnees' } },
+						{ label: 'Scheduled Tasks', slug: 'features/scheduled-tasks', translations: { fr: 'Taches planifiees' } },
+						{ label: 'API Client', slug: 'features/api-client', translations: { fr: 'Client d\'API' } },
 						{ label: 'Security & Guardrails', slug: 'features/security', translations: { fr: 'Securite & Garde-fous' } },
-						{ label: 'REST API & Swagger', slug: 'features/rest-api', translations: { fr: 'API REST & Swagger' } },
+						{ label: 'Permissions', slug: 'features/permissions', translations: { fr: 'Droits' } },
+					],
+				},
+				{
+					label: 'Integrations',
+					translations: { fr: 'Intégrations' },
+					items: [
+						{ label: 'REST API', slug: 'features/rest-api', translations: { fr: 'API REST' } },
+						{ label: 'MCP Server', slug: 'features/mcp', translations: { fr: 'Serveur MCP' } },
 					],
 				},
 				{
@@ -60,7 +72,7 @@ export default defineConfig({
 					translations: { fr: 'Administration' },
 					items: [
 						{ label: 'User management', slug: 'admin/users', translations: { fr: 'Gestion des utilisateurs' } },
-						{ label: 'Groups & permissions', slug: 'admin/groups', translations: { fr: 'Groupes & permissions' } },
+						{ label: 'Groups', slug: 'admin/groups', translations: { fr: 'Groupes' } },
 					],
 				},
 			],

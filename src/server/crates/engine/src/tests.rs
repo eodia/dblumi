@@ -13,6 +13,10 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+mod history;
+mod looks;
+mod permissions;
+
 /// A fresh directory under `target/engine-tests` (never the system temp dir).
 pub fn scratch_dir(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -53,11 +57,12 @@ impl Ctx {
                 c.execute(
                     "INSERT INTO users (id, email, name, role) VALUES (?, ?, ?, ?)",
                     params![uid.as_str(), mail.as_str(), "User", r.as_str()],
-                )
+                )?;
+                dblumi_base::decide::grant_legacy_role(c, &uid, &r)
             })
             .await
             .unwrap();
-        let token = jwt::sign(&self.state.config.jwt_secret, &id, email, role, Utc::now());
+        let token = jwt::sign(&self.state.config.jwt_secret, &id, email, Utc::now());
         (id, token)
     }
 
@@ -174,7 +179,8 @@ async fn connection_crud_and_visibility() {
         keys,
         [
             "id", "name", "driver", "host", "port", "database", "username", "filePath", "ssl", "options", "color",
-            "environment", "createdBy", "createdAt", "updatedAt"
+            "icon", "environment", "createdBy", "createdAt", "updatedAt", "sshEnabled", "sshHost", "sshPort",
+            "sshUser", "sshAuth", "sshHasPassword", "sshHasKey", "sshHasPassphrase"
         ]
     );
     assert_eq!(c["ssl"], false);
@@ -225,13 +231,54 @@ async fn connection_crud_and_visibility() {
 
     // Update: only given fields; options may be cleared with null.
     let (status, body) = ctx
-        .call(Method::PUT, &format!("/api/v1/connections/{id}"), &a, Some(json!({ "name": "PG2", "options": null, "color": "#f00" })))
+        .call(Method::PUT, &format!("/api/v1/connections/{id}"), &a, Some(json!({ "name": "PG2", "options": null, "color": "#f00", "icon": "emoji:🐘" })))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["connection"]["name"], "PG2");
     assert_eq!(body["connection"]["options"], Value::Null);
     assert_eq!(body["connection"]["color"], "#f00");
+    assert_eq!(body["connection"]["icon"], "emoji:🐘");
     assert_eq!(body["connection"]["host"], "db.local");
+
+    // Duplicate: owner only; the copy is private to its creator, password included.
+    let (status, _) = ctx.call(Method::POST, &format!("/api/v1/connections/{id}/duplicate"), &b, Some(json!({ "name": "Copy" }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = ctx.call(Method::POST, &format!("/api/v1/connections/{id}/duplicate"), &a, Some(json!({ "name": "PG2 (copie)" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let copy = &body["connection"];
+    assert_ne!(copy["id"], json!(id));
+    assert_eq!(copy["name"], "PG2 (copie)");
+    assert_eq!((copy["host"].clone(), copy["color"].clone(), copy["environment"].clone()), (json!("db.local"), json!("#f00"), json!("prod")));
+    assert_eq!(copy["icon"], "emoji:🐘");
+    let copy_id = copy["id"].as_str().unwrap().to_string();
+    let cid = copy_id.clone();
+    let blob = ctx
+        .state
+        .db
+        .call(move |c| c.query_opt("SELECT password_encrypted FROM connections WHERE id = ?", params![cid.as_str()], |s| s.read::<Vec<u8>, _>(0)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dblumi_base::crypto::decrypt(&ctx.state.config.encryption_key, &blob).unwrap(), "secret");
+    let (_, list) = ctx.call(Method::GET, "/api/v1/connections", &b, None).await;
+    assert_eq!(list["connections"].as_array().unwrap().len(), 1);
+
+    // drop-database: owner only, never the connection's own database.
+    let (status, _) = ctx.call(Method::POST, &format!("/api/v1/connections/{id}/drop-database"), &b, Some(json!({ "name": "x" }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = ctx.call(Method::PUT, &format!("/api/v1/connections/{copy_id}"), &a, Some(json!({ "database": "main" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = ctx.call(Method::POST, &format!("/api/v1/connections/{copy_id}/drop-database"), &a, Some(json!({ "name": "main" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["title"], "La base par défaut de la connexion ne peut pas être supprimée.");
+    let (status, body) = ctx.call(Method::POST, &format!("/api/v1/connections/{copy_id}/rename-database"), &a, Some(json!({ "name": "main", "newName": "other" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["title"], "La base par défaut de la connexion ne peut pas être renommée.");
+    // null clears the colour and the pictogram.
+    let (_, body) = ctx.call(Method::PUT, &format!("/api/v1/connections/{copy_id}"), &a, Some(json!({ "color": null, "icon": null }))).await;
+    assert_eq!((body["connection"]["color"].clone(), body["connection"]["icon"].clone()), (Value::Null, Value::Null));
+    let (status, _) = ctx.call(Method::DELETE, &format!("/api/v1/connections/{copy_id}"), &a, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     let (status, body) = ctx.raw(Method::DELETE, &format!("/api/v1/connections/{id}"), &a, None).await.into_status_text();
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -241,6 +288,80 @@ async fn connection_crud_and_visibility() {
     ctx.finish().await;
 }
 
+#[tokio::test]
+async fn ssh_settings_are_stored_without_leaking_secrets() {
+    let ctx = setup("ssh");
+    let (_, a) = ctx.user("alice@x.io", "editor").await;
+    let pg = json!({ "name": "PG", "driver": "postgresql", "host": "db.internal", "port": 5432, "username": "app", "password": "x" });
+    let with = |extra: Value| {
+        let mut body = pg.clone();
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        Some(body)
+    };
+
+    let (status, _, text) = ctx
+        .raw(
+            Method::POST,
+            "/api/v1/connections",
+            &a,
+            with(json!({ "sshEnabled": true, "sshHost": "bastion", "sshUser": "deploy", "sshPassword": "pa55-SSH" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert!(!text.contains("pa55-SSH"), "{text}");
+    let c: Value = serde_json::from_str::<Value>(&text).unwrap()["connection"].clone();
+    let id = c["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (&c["sshEnabled"], &c["sshHost"], &c["sshPort"], &c["sshUser"], &c["sshAuth"]),
+        (&json!(true), &json!("bastion"), &json!(22), &json!("deploy"), &json!("password"))
+    );
+    assert_eq!((&c["sshHasPassword"], &c["sshHasKey"]), (&json!(true), &json!(false)));
+
+    // An empty secret keeps the stored one; switching to a key requires one.
+    let uri = format!("/api/v1/connections/{id}");
+    let (status, body) = ctx.call(Method::PUT, &uri, &a, Some(json!({ "sshPort": 2222, "sshPassword": "" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["connection"]["sshPort"], &body["connection"]["sshHasPassword"]), (&json!(2222), &json!(true)));
+    let (status, _) = ctx.call(Method::PUT, &uri, &a, Some(json!({ "sshAuth": "key" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+    let (status, _, text) =
+        ctx.raw(Method::PUT, &uri, &a, Some(json!({ "sshAuth": "key", "sshPrivateKey": key, "sshPassphrase": "phr4se" }))).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!text.contains("AAAA") && !text.contains("phr4se"), "{text}");
+    let c: Value = serde_json::from_str::<Value>(&text).unwrap()["connection"].clone();
+    assert_eq!((&c["sshAuth"], &c["sshHasKey"], &c["sshHasPassphrase"]), (&json!("key"), &json!(true), &json!(true)));
+
+    // The copy keeps the tunnel and its secrets.
+    let (status, body) = ctx.call(Method::POST, &format!("{uri}/duplicate"), &a, Some(json!({ "name": "PG copy" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let copy = &body["connection"];
+    assert_eq!((&copy["sshHost"], &copy["sshPort"], &copy["sshHasKey"]), (&json!("bastion"), &json!(2222), &json!(true)));
+
+    let (status, body) = ctx.call(Method::PUT, &uri, &a, Some(json!({ "sshEnabled": false }))).await;
+    assert_eq!((status, &body["connection"]["sshEnabled"]), (StatusCode::OK, &json!(false)));
+
+    // Missing settings, unsupported drivers and option-like names are refused.
+    for extra in [
+        json!({ "sshEnabled": true, "sshUser": "u", "sshPassword": "p" }),
+        json!({ "sshEnabled": true, "sshHost": "h", "sshUser": "u" }),
+        json!({ "sshEnabled": true, "sshHost": "-oProxyCommand=calc", "sshUser": "u", "sshPassword": "p" }),
+        json!({ "sshEnabled": true, "sshHost": "h", "sshUser": "u", "sshPassword": "p", "sshAuth": "agent" }),
+    ] {
+        let (status, body) = ctx.call(Method::POST, "/api/v1/connections", &a, with(extra.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{extra} -> {body}");
+    }
+    let (status, body) = ctx
+        .call(
+            Method::POST,
+            "/api/v1/connections",
+            &a,
+            Some(json!({ "name": "S", "driver": "sqlite", "filePath": ctx.db_file("s.db"), "sshEnabled": true, "sshHost": "h", "sshUser": "u", "sshPassword": "p" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    ctx.finish().await;
+}
 trait IntoStatusText {
     fn into_status_text(self) -> (StatusCode, String);
 }
@@ -429,6 +550,21 @@ async fn sqlite_end_to_end() {
     let (status, body) = ctx.call(Method::POST, &format!("/api/v1/connections/{id}/create-database"), &a, Some(json!({ "name": "x" }))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["title"], "Création de base non supportée par SQLite.");
+    let (status, body) = ctx.call(Method::POST, &format!("/api/v1/connections/{id}/drop-database"), &a, Some(json!({ "name": "x" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["title"], "Suppression de base non supportée par SQLite.");
+    let (status, body) = ctx.call(Method::POST, &format!("/api/v1/connections/{id}/rename-database"), &a, Some(json!({ "name": "x", "newName": "y" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["title"], "Renommage de base non supporté par SQLite.");
+    let (status, body) = ctx.call(Method::GET, &format!("/api/v1/connections/{id}/activity"), &a, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["supported"], false);
+    assert_eq!(body["sessions"], json!([]));
+    let (status, body) = ctx.call(Method::POST, &format!("/api/v1/connections/{id}/activity/1/kill"), &a, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["title"], "Action non supportée par SQLite.");
+    let (status, _) = ctx.call(Method::GET, &format!("/api/v1/connections/{}/activity", uuid::Uuid::new_v4()), &a, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // switch-database keeps working (runtime only)
     let (_, body) = ctx.call(Method::POST, &format!("/api/v1/connections/{id}/switch-database"), &a, Some(json!({ "database": "main" }))).await;
@@ -489,5 +625,43 @@ async fn group_shares_and_admin_management() {
     let (_, _, text) = ctx.raw(Method::POST, "/api/v1/query", &b, Some(json!({ "connectionId": id, "sql": "SELECT count(*) AS n FROM items" }))).await;
     assert_eq!(sse(&text)[1].1, json!([{ "n": 3 }]));
     crate::release(&id);
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn explain_plan_on_sqlite() {
+    let ctx = setup("explain");
+    let (_, a) = ctx.user("alice@x.io", "editor").await;
+    let id = ctx.sqlite_connection(&a).await;
+    let url = "/api/v1/query/explain";
+
+    let (status, body) = ctx.call(Method::POST, url, &a, Some(json!({ "connectionId": id, "sql": "SELECT * FROM items WHERE name = 'x';" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["format"], "sqlite-eqp");
+    assert_eq!(body["analyzed"], false);
+    assert_eq!(body["root"]["operation"], "Query plan");
+    let scan = &body["root"]["children"][0];
+    assert_eq!(scan["operation"], "Table scan", "{body}");
+    assert_eq!(scan["relation"], "items");
+    assert_eq!(scan["warnings"][0]["kind"], "fullScan");
+    assert!(body["raw"].as_str().unwrap().contains("SCAN"), "{body}");
+
+    // A typed EXPLAIN prefix is ignored; an index lookup is a search.
+    let (status, body) =
+        ctx.call(Method::POST, url, &a, Some(json!({ "connectionId": id, "sql": "EXPLAIN QUERY PLAN SELECT * FROM items WHERE id = 2" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["root"]["children"][0]["operation"], "Index search", "{body}");
+
+    let (status, body) = ctx.call(Method::POST, url, &a, Some(json!({ "connectionId": id, "sql": "SELECT 1; SELECT 2" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["type"], "error");
+    let (status, _) = ctx.call(Method::POST, url, &a, Some(json!({ "connectionId": id, "sql": "SELECT 1", "analyze": true }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = ctx.call(Method::POST, url, &a, Some(json!({ "connectionId": id, "sql": "SELECT * FROM nope" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["message"].as_str().unwrap().contains("no such table"), "{body}");
+    let unknown = "00000000-0000-4000-8000-000000000000";
+    let (status, _) = ctx.call(Method::POST, url, &a, Some(json!({ "connectionId": unknown, "sql": "SELECT 1" }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     ctx.finish().await;
 }

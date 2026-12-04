@@ -35,7 +35,7 @@ impl Ctx {
             })
             .await
             .unwrap();
-        jwt::sign(&Config::for_tests().jwt_secret, id, &format!("{id}@example.com"), "editor", Utc::now())
+        jwt::sign(&Config::for_tests().jwt_secret, id, &format!("{id}@example.com"), Utc::now())
     }
 
     async fn sql(&self, sql: &'static str, values: Vec<dblumi_base::db::Value>) {

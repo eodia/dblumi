@@ -121,6 +121,7 @@ impl<'a> Schema<'a> {
     }
 
     /// `z.enum([...])`, `.optional()` with `optional`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn one_of(&mut self, key: &str, options: &[&str], optional: bool) -> Option<String> {
         let expected = options.iter().map(|o| format!("'{o}'")).collect::<Vec<_>>().join(" | ");
         match self.field(key, optional, &expected)? {

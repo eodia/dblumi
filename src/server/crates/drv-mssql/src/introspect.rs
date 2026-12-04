@@ -169,6 +169,7 @@ pub fn build_schema(cols: Vec<Row>, indexes: Vec<Row>, fks: Vec<Row>, routines: 
                     columns: Vec::new(),
                     indexes: Vec::new(),
                     foreign_keys: Vec::new(),
+                    schema: Some(text(c, "schema_name")),
                 });
                 tables.len() - 1
             }
@@ -235,6 +236,7 @@ pub fn build_schema(cols: Vec<Row>, indexes: Vec<Row>, fks: Vec<Row>, routines: 
             f.insert("return_type".into(), return_type);
             f.insert("arguments".into(), null_to_empty(get(r, "arguments")));
             f.insert("language".into(), Value::String("tsql".into()));
+            f.insert("schema".into(), Value::String(text(r, "schema_name")));
             f
         })
         .collect();
@@ -649,17 +651,17 @@ mod tests {
                 "tables": [
                     {"name": "users", "type": "table", "comment": "",
                      "columns": [{"name": "id", "dataType": "int", "nullable": false, "primaryKey": true}],
-                     "indexes": [{"name": "ix_a", "columns": ["id"], "unique": true}], "foreignKeys": []},
+                     "indexes": [{"name": "ix_a", "columns": ["id"], "unique": true}], "foreignKeys": [], "schema": "dbo"},
                     {"name": "sales.v_orders", "type": "view", "comment": "Orders",
                      "columns": [{"name": "user_id", "dataType": "int", "nullable": true, "primaryKey": false}],
                      "indexes": [],
                      "foreignKeys": [{"name": "fk_u", "fields": ["user_id"], "referencedDatabase": "dbo",
                                       "referencedTable": "users", "referencedFields": ["id"],
-                                      "onDelete": "NO ACTION", "onUpdate": "CASCADE"}]},
+                                      "onDelete": "NO ACTION", "onUpdate": "CASCADE"}], "schema": "sales"},
                 ],
                 "functions": [
-                    {"name": "p", "kind": "procedure", "return_type": "", "arguments": "@a int", "language": "tsql"},
-                    {"name": "rpt.f", "kind": "function", "return_type": "TABLE", "arguments": "", "language": "tsql"},
+                    {"name": "p", "kind": "procedure", "return_type": "", "arguments": "@a int", "language": "tsql", "schema": "dbo"},
+                    {"name": "rpt.f", "kind": "function", "return_type": "TABLE", "arguments": "", "language": "tsql", "schema": "rpt"},
                 ],
             })
         );

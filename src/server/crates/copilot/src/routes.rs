@@ -7,10 +7,10 @@ use std::{
 };
 
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use dblumi_base::{
@@ -28,6 +28,8 @@ use dblumi_engine::{
 use regex::Regex;
 use serde_json::{json, Value};
 
+use crate::attachments;
+use crate::conversations::{self, NewMessage};
 use crate::prompt::TabContext;
 use crate::service::{self, Chunk, StreamError};
 
@@ -36,9 +38,42 @@ static QUOTA: LazyLock<Quota> = LazyLock::new(Quota::default);
 
 const MONGO_DEFAULT_DATABASE: &str = "test";
 
+/// Takes one message from `user_id`'s hourly copilot quota: the 429 to send
+/// back when it is spent.
+pub fn take_quota(state: &AppState, user_id: &str) -> Option<Response> {
+    let settings = ai::settings(&state.config);
+    let quota = QUOTA.take(user_id, settings.hourly_quota, Instant::now());
+    if quota.allowed {
+        return None;
+    }
+    let limit = quota.limit.map(|l| l.to_string()).unwrap_or_else(|| "undefined".into());
+    let minutes = quota.retry_after_sec.div_ceil(60);
+    let mut res = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "type": "error",
+            "code": "AI_QUOTA_EXCEEDED",
+            "message": format!("Quota du copilot atteint ({limit} messages par heure). Réessayez dans {minutes} min."),
+        })),
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&quota.retry_after_sec.to_string()) {
+        res.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    Some(res)
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/copilot", post(copilot))
+        // Up to 20 MB of files per message, in base64, with those of the messages before.
+        .route("/api/v1/copilot", post(copilot).layer(DefaultBodyLimit::max(100 * 1024 * 1024)))
+        .route("/api/v1/copilot/fix", post(crate::assist::fix))
+        .route("/api/v1/copilot/explain", post(crate::assist::explain))
+        .route("/api/v1/copilot/conversations", get(conversations::list).delete(conversations::delete_all))
+        .route(
+            "/api/v1/copilot/conversations/{id}",
+            get(conversations::get).patch(conversations::rename).delete(conversations::delete),
+        )
         .route("/api/v1/import/map-columns", post(map_columns))
 }
 
@@ -146,10 +181,22 @@ impl Issues {
     }
 }
 
+/// A message of the conversation: its role, its text, and the files attached to it.
+struct InputMessage {
+    role: String,
+    content: String,
+    attachments: Vec<Value>,
+}
+
 struct CopilotInput {
     connection_id: String,
-    messages: Vec<(String, String)>,
+    messages: Vec<InputMessage>,
     context: Option<TabContext>,
+    /// The conversation to go on with: its history is read from the catalog,
+    /// only the last message sent is new.
+    conversation_id: Option<String>,
+    /// A new answer to the conversation's last question (no message is sent).
+    regenerate: bool,
 }
 
 /// `CopilotSchema`.
@@ -168,17 +215,50 @@ fn parse_copilot(body: &Value) -> Result<CopilotInput, ApiError> {
         }
     }
 
+    let conversation_id = match obj.get("conversationId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if UUID.is_match(id) => Some(id.clone()),
+        Some(Value::String(_)) => {
+            z.0.push(json!({ "validation": "uuid", "code": "invalid_string", "message": "Invalid uuid", "path": ["conversationId"] }));
+            None
+        }
+        other => {
+            z.invalid_type(json!(["conversationId"]), "string", other);
+            None
+        }
+    };
+    let regenerate = match obj.get("regenerate") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        other => {
+            z.invalid_type(json!(["regenerate"]), "boolean", other);
+            false
+        }
+    };
+    // A new answer to a kept conversation needs no message.
+    let min_messages = if regenerate && conversation_id.is_some() { 0 } else { 1 };
+
     let mut messages = Vec::new();
-    if let Some(items) = z.array("messages", obj.get("messages"), 1, None) {
+    if let Some(items) = z.array("messages", obj.get("messages"), min_messages, None) {
         for (i, item) in items.iter().enumerate() {
             let Some(m) = item.as_object() else {
                 z.invalid_type(json!(["messages", i]), "object", Some(item));
                 continue;
             };
             let role = z.one_of(json!(["messages", i, "role"]), m.get("role"), &["user", "assistant"]);
-            let content = z.string(json!(["messages", i, "content"]), m.get("content"), Some(1));
+            let attachments = match m.get("attachments") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(a)) => a.clone(),
+                other => {
+                    z.invalid_type(json!(["messages", i, "attachments"]), "array", other);
+                    Vec::new()
+                }
+            };
+            // A message may be its files alone.
+            let min = if attachments.is_empty() { Some(1) } else { None };
+            let content = z.string(json!(["messages", i, "content"]), m.get("content"), min);
             if let (Some(role), Some(content)) = (role, content) {
-                messages.push((role, content));
+                messages.push(InputMessage { role, content, attachments });
             }
         }
     }
@@ -201,7 +281,7 @@ fn parse_copilot(body: &Value) -> Result<CopilotInput, ApiError> {
     };
 
     z.finish()?;
-    Ok(CopilotInput { connection_id: connection_id.unwrap_or_default(), messages, context })
+    Ok(CopilotInput { connection_id: connection_id.unwrap_or_default(), messages, context, conversation_id, regenerate })
 }
 
 /// `sourceColumns`, then `targetColumns` as `(name, dataType)`.
@@ -246,26 +326,125 @@ fn parse_map_columns(body: &Value) -> Result<MapColumnsInput, ApiError> {
 
 // ── POST /api/v1/copilot ──
 
+/// A message sent: as the provider takes it, and as the catalog keeps it.
+struct Prepared {
+    provider: Value,
+    stored: NewMessage,
+}
+
+/// The messages sent, read: one with files becomes the blocks of its files (their text, or
+/// the image itself), then its own text.
+async fn prepare(messages: Vec<InputMessage>) -> Result<Vec<Prepared>, String> {
+    tokio::task::spawn_blocking(move || {
+        messages
+            .into_iter()
+            .map(|m| {
+                if m.attachments.is_empty() || m.role != "user" {
+                    return Ok(Prepared {
+                        provider: json!({ "role": m.role, "content": m.content }),
+                        stored: NewMessage { role: m.role, content: m.content, ..NewMessage::default() },
+                    });
+                }
+                let files = attachments::attachment_blocks(&m.attachments).map_err(|e| e.message)?;
+                let mut blocks = files.clone();
+                if !js_trim(&m.content).is_empty() {
+                    blocks.push(json!({ "type": "text", "text": m.content }));
+                }
+                Ok(Prepared {
+                    provider: json!({ "role": m.role, "content": blocks }),
+                    stored: NewMessage {
+                        role: m.role,
+                        content: m.content,
+                        files: conversations::shown_files(&m.attachments),
+                        blocks: conversations::stored_blocks(&files),
+                        error: None,
+                    },
+                })
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The conversation an exchange is written to, and the history the model reads.
+struct Kept {
+    id: String,
+    title: String,
+    messages: Vec<Value>,
+}
+
+/// Opens (or starts) the conversation of an exchange and writes the messages sent to it.
+/// `Ok(Err(response))`: the request is refused.
+async fn keep_exchange(
+    state: &AppState,
+    user_id: &str,
+    input_conversation: Option<String>,
+    regenerate: bool,
+    sent: Vec<Prepared>,
+    connection_id: &str,
+    database: &str,
+) -> Result<Result<Kept, Response>, ApiError> {
+    let (provider, stored): (Vec<Value>, Vec<NewMessage>) = sent.into_iter().map(|p| (p.provider, p.stored)).unzip();
+    let (user_id, connection_id) = (user_id.to_string(), connection_id.to_string());
+    let database = (!database.is_empty()).then(|| database.to_string());
+    let opened = state
+        .db
+        .call(move |c| {
+            let (id, title, before) = match input_conversation {
+                Some(id) => {
+                    let Some(found) = conversations::find(c, &id, &user_id)? else { return Ok(None) };
+                    if regenerate {
+                        conversations::drop_last_answer(c, &id)?;
+                    }
+                    let before = conversations::messages(c, &id)?;
+                    conversations::set_context(c, &id, &connection_id, database.as_deref())?;
+                    (id, found.title, before)
+                }
+                None => {
+                    let first = stored.iter().find(|m| m.role == "user");
+                    let title = conversations::auto_title(
+                        first.map(|m| m.content.as_str()).unwrap_or(""),
+                        first.map(|m| m.files.as_slice()).unwrap_or(&[]),
+                    );
+                    let id = conversations::create(c, &user_id, &title, Some(&connection_id), database.as_deref())?;
+                    (id, title, Vec::new())
+                }
+            };
+            conversations::append(c, &id, &stored)?;
+            Ok(Some((id, title, before)))
+        })
+        .await?;
+    let Some((id, title, before)) = opened else {
+        return Ok(Err(type_error(404, conversations::NOT_FOUND)));
+    };
+    let messages = conversations::history(&before, provider);
+    if messages.last().is_none_or(|m| m["role"] != "user") {
+        return Ok(Err(type_error(400, "Aucune question à laquelle répondre dans cette conversation.")));
+    }
+    Ok(Ok(Kept { id, title, messages }))
+}
+
 async fn copilot(State(state): State<AppState>, user: AuthUser, JsonBody(body): JsonBody) -> Result<Response, ApiError> {
     let input = parse_copilot(&body)?;
-
-    let settings = ai::settings(&state.config);
-    let quota = QUOTA.take(&user.id, settings.hourly_quota, Instant::now());
-    if !quota.allowed {
-        let limit = quota.limit.map(|l| l.to_string()).unwrap_or_else(|| "undefined".into());
-        let minutes = quota.retry_after_sec.div_ceil(60);
-        let mut res = (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({
-                "type": "error",
-                "code": "AI_QUOTA_EXCEEDED",
-                "message": format!("Quota du copilot atteint ({limit} messages par heure). Réessayez dans {minutes} min."),
-            })),
-        )
-            .into_response();
-        if let Ok(v) = HeaderValue::from_str(&quota.retry_after_sec.to_string()) {
-            res.headers_mut().insert(header::RETRY_AFTER, v);
+    let mut sent = input.messages;
+    // A kept conversation: its history is the catalog's, only the last message is new.
+    if input.conversation_id.is_some() {
+        if input.regenerate {
+            sent.clear();
+        } else {
+            sent = sent.split_off(sent.len().saturating_sub(1));
         }
+    }
+    if !sent.is_empty() && sent.last().is_some_and(|m| m.role != "user") {
+        return Ok(type_error(400, "Le dernier message doit venir de l'utilisateur."));
+    }
+    let prepared = match prepare(sent).await {
+        Ok(m) => m,
+        Err(message) => return Ok(type_error(400, &message)),
+    };
+
+    if let Some(res) = take_quota(&state, &user.id) {
         return Ok(res);
     }
 
@@ -293,7 +472,20 @@ async fn copilot(State(state): State<AppState>, user: AuthUser, JsonBody(body): 
     } else {
         live.unwrap_or_default()
     };
-    let (schema, functions) = match fetch_schema(&state, &conn).await {
+
+    // Kept in the catalog when the copilot can answer; otherwise the stream only says why.
+    let (conversation, messages) = if service::require_ai(&state.config).is_ok() {
+        match keep_exchange(&state, &user.id, input.conversation_id, input.regenerate, prepared, &conn.id, &database).await? {
+            Ok(kept) => (Some((kept.id, kept.title)), kept.messages),
+            Err(refused) => return Ok(refused),
+        }
+    } else {
+        (None, prepared.into_iter().map(|p| p.provider).collect::<Vec<_>>())
+    };
+
+    // An API collection has no schema to describe.
+    let fetched = if driver == DbDriver::Http { Ok(Default::default()) } else { fetch_schema(&state, &conn).await };
+    let (schema, functions) = match fetched {
         Ok(s) => (s.tables, s.functions),
         Err(err) => {
             log::warn!("Failed to fetch schema for copilot: {}", err.message_or("unknown error"));
@@ -302,30 +494,61 @@ async fn copilot(State(state): State<AppState>, user: AuthUser, JsonBody(body): 
     };
 
     Ok(sse_response(move |tx: SseSender| async move {
-        let mut emit = |chunk: Chunk| match chunk {
-            Chunk::Text(text) => tx.send("text", json!({ "text": text })),
-            Chunk::Done => tx.send("done", json!({})),
-            Chunk::Error(message) => tx.send("error", json!({ "message": message })),
+        if let Some((id, title)) = &conversation {
+            tx.send("conversation", json!({ "id": id, "title": title }));
+        }
+        let mut answer = String::new();
+        let mut failure: Option<String> = None;
+        // `None`: the client went away (stopped), and the provider's stream with it.
+        let finished = {
+            let mut emit = |chunk: Chunk| match chunk {
+                Chunk::Text(text) => {
+                    answer.push_str(&text);
+                    tx.send("text", json!({ "text": text }));
+                }
+                Chunk::Done => tx.send("done", json!({})),
+                Chunk::Error(message) => {
+                    tx.send("error", json!({ "message": message }));
+                    failure = Some(message);
+                }
+            };
+            let work = service::stream_copilot_response(
+                &state,
+                &user.id,
+                &messages,
+                &schema,
+                &functions,
+                driver,
+                &database,
+                Some(&lang),
+                input.context.as_ref(),
+                &mut emit,
+            );
+            tokio::select! {
+                result = work => Some(result),
+                () = tx.closed() => None,
+            }
         };
-        let result = service::stream_copilot_response(
-            &state,
-            &user.id,
-            &input.messages,
-            &schema,
-            &functions,
-            driver,
-            &database,
-            Some(&lang),
-            input.context.as_ref(),
-            &mut emit,
-        )
-        .await;
-        match result {
-            Ok(()) => {}
-            Err(StreamError::Copilot(message)) => tx.send("error", json!({ "message": message })),
-            Err(StreamError::Internal(message)) => {
+        match finished {
+            Some(Ok(())) | None => {}
+            Some(Err(StreamError::Copilot(message))) => {
+                tx.send("error", json!({ "message": message }));
+                failure = Some(message);
+            }
+            Some(Err(StreamError::Internal(message))) => {
                 log::error!("Copilot stream error: {message}");
                 tx.send("error", json!({ "message": message }));
+                failure = Some(message);
+            }
+        }
+        // The answer as the panel shows it; a stop before any word leaves none.
+        if let Some((id, _)) = conversation {
+            if answer.is_empty() && failure.is_none() {
+                return;
+            }
+            let message = NewMessage { role: "assistant".into(), content: answer, error: failure, ..NewMessage::default() };
+            if let Err(e) = state.db.call(move |c| conversations::append(c, &id, &[message])).await {
+                log::error!("Copilot conversation not saved: {e:?}");
             }
         }
     }))

@@ -29,7 +29,8 @@ import {
   syntaxHighlighting,
   defaultHighlightStyle,
 } from '@codemirror/language'
-import { searchKeymap, highlightSelectionMatches, search } from '@codemirror/search'
+import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
+import { useSearchPanel } from './SearchPanel'
 import { lintGutter, linter, type Diagnostic } from '@codemirror/lint'
 import { sql, PostgreSQL, MySQL, MSSQL, type SQLNamespace } from '@codemirror/lang-sql'
 import { javascript } from '@codemirror/lang-javascript'
@@ -42,8 +43,11 @@ import { buildRedisCompletions, redisLanguage } from './redis-language'
 import { useAuthStore } from '@/stores/auth.store'
 import { useEditorStore } from '@/stores/editor.store'
 import { useI18n } from '@/i18n'
-import { connectionsApi, type Connection, type SchemaTable, type SchemaFunction } from '@/api/connections'
+import { connectionsApi, type Connection, type SchemaTable, type SchemaFunction, schemaQuery, isViewType } from '@/api/connections'
 import { cn, canReadClipboard, copyText } from '@/lib/utils'
+import { useCopilotInfo } from '@/api/settings'
+import { useCopilotAssist } from '@/stores/copilot-assist.store'
+import { ExplainPanel } from '@/components/copilot/ExplainPanel'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -92,55 +96,9 @@ const dblumiEditorTheme = EditorView.theme({
   '.cm-matchingBracket': { backgroundColor: G15, outline: `1px solid ${G30}` },
   '.cm-nonmatchingBracket': { backgroundColor: '#ef444425', outline: '1px solid #ef444440' },
 
-  // Search panel — dblumi look
+  // Search matches
   '.cm-searchMatch': { backgroundColor: '#f59e0b30', outline: '1px solid #f59e0b50' },
   '.cm-searchMatch.cm-searchMatch-selected': { backgroundColor: `${G15}` },
-  '.cm-panels': { backgroundColor: '#171717', borderBottom: '1px solid #222323', color: '#FAFAFA' },
-  '.cm-panel.cm-search': {
-    padding: '8px 12px',
-    display: 'flex',
-    flexWrap: 'wrap',
-    gap: '6px',
-    alignItems: 'center',
-    fontSize: '12px',
-  },
-  '.cm-panel.cm-search input': {
-    backgroundColor: '#27272A',
-    border: '1px solid #3F3F46',
-    borderRadius: '6px',
-    color: '#FAFAFA',
-    padding: '4px 8px',
-    fontSize: '12px',
-    fontFamily: 'inherit',
-    outline: 'none',
-    transition: 'border-color 0.15s',
-  },
-  '.cm-panel.cm-search input:focus': { borderColor: G, boxShadow: `0 0 0 1px ${G30}` },
-  '.cm-panel.cm-search button': {
-    backgroundColor: '#27272A',
-    border: '1px solid #3F3F46',
-    borderRadius: '6px',
-    color: '#A1A1AA',
-    padding: '4px 10px',
-    fontSize: '12px',
-    fontFamily: 'inherit',
-    cursor: 'pointer',
-    transition: 'all 0.15s',
-  },
-  '.cm-panel.cm-search button:hover': { backgroundColor: '#3F3F46', color: '#FAFAFA' },
-  '.cm-panel.cm-search button[name="close"]': {
-    backgroundColor: 'transparent',
-    border: 'none',
-    color: '#71717A',
-    padding: '4px',
-    borderRadius: '4px',
-  },
-  '.cm-panel.cm-search button[name="close"]:hover': { color: '#FAFAFA', backgroundColor: '#27272A' },
-  '.cm-panel.cm-search label': { color: '#A1A1AA', fontSize: '11px', display: 'flex', alignItems: 'center', gap: '4px' },
-  '.cm-panel.cm-search label input[type="checkbox"]': {
-    accentColor: G,
-  },
-  '.cm-panel.cm-search br': { display: 'none' },
 
   // Selection matches
   '.cm-selectionMatch': { backgroundColor: `${G10}` },
@@ -258,7 +216,7 @@ function buildMongoCompletions(tables: SchemaTable[]): (ctx: CompletionContext) 
   const collections: Completion[] = tables.map((tbl) => ({
     label: tbl.name,
     type: 'class',
-    detail: tbl.type === 'view' ? 'view' : 'collection',
+    detail: isViewType(tbl.type) ? 'view' : 'collection',
     // Names mongosh cannot reach with a dot go through getCollection().
     ...(plain.test(tbl.name) ? {} : { apply: `getCollection(${JSON.stringify(tbl.name)})` }),
   }))
@@ -376,6 +334,7 @@ export function SqlEditor({ onSave }: Props) {
   const collabCompartment = useRef(new Compartment())
   const historyCompartment = useRef(new Compartment())
   const { locale, t } = useI18n()
+  const searchPanel = useSearchPanel({ dark: true })
 
   const { tabs, activeTabId, activeConnectionId, setSql, setSelection, executeQuery, executeSelection } = useEditorStore()
   const activeTab = tabs.find((t) => t.id === activeTabId)
@@ -391,9 +350,10 @@ export function SqlEditor({ onSave }: Props) {
   })
   const activeConnection: Connection | undefined = connData?.connections.find((c) => c.id === activeConnectionId)
 
+  const activeDatabase = useEditorStore((s) => s.activeDatabase)
+
   const { data: schemaData } = useQuery({
-    queryKey: ['schema', activeConnectionId],
-    queryFn: () => connectionsApi.schema(activeConnectionId!),
+    ...schemaQuery(activeConnectionId, activeDatabase),
     enabled: !!activeConnectionId,
     staleTime: 5 * 60 * 1000,
   })
@@ -421,6 +381,17 @@ export function SqlEditor({ onSave }: Props) {
 
   // The SQL linter flags quotes and parentheses: it would misreport JavaScript.
   const lintExtension = useMemo(() => (notSql ? [] : linter(sqlLinter, { delay: 500 })), [notSql])
+
+  // Read by the keymap, which is built once.
+  const { data: copilotInfo } = useCopilotInfo()
+  const aiEnabled = !!copilotInfo?.enabled
+  const assistRef = useRef({ aiEnabled, locale })
+  assistRef.current = { aiEnabled, locale }
+  const explainWithAi = useCallback(() => {
+    if (!assistRef.current.aiEnabled) return false
+    void useCopilotAssist.getState().explainFromEditor(assistRef.current.locale)
+    return true
+  }, [])
 
   // Create editor once
   useEffect(() => {
@@ -461,7 +432,7 @@ export function SqlEditor({ onSave }: Props) {
           autocompletion({ activateOnTyping: true, icons: true }),
 
           // Search (Ctrl+F / Ctrl+H)
-          search({ top: true }),
+          searchPanel.extension,
 
           // Linting
           lintCompartment.current.of(lintExtension),
@@ -482,6 +453,7 @@ export function SqlEditor({ onSave }: Props) {
               sel ? executeSelection() : executeQuery()
               return true
             }},
+            { key: 'Mod-Shift-e', run: () => explainWithAi() },
             indentWithTab,
             ...closeBracketsKeymap,
             ...searchKeymap,
@@ -529,6 +501,16 @@ export function SqlEditor({ onSave }: Props) {
     return () => { view.destroy(); viewRef.current = null }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // The toolbar's "Explain" and the results' "Fix" work on this view.
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    useCopilotAssist.getState().registerEditor(view, activeConnection?.driver)
+    return () => {
+      if (useCopilotAssist.getState().editor?.view === view) useCopilotAssist.getState().registerEditor(null)
+    }
+  }, [activeConnection?.driver])
 
   // Reconfigure language, completions and linter when the schema or the driver changes
   useEffect(() => {
@@ -754,8 +736,16 @@ export function SqlEditor({ onSave }: Props) {
             {t('editor.beautify')}
             <ContextMenuShortcut>⇧⌘F</ContextMenuShortcut>
           </ContextMenuItem>
+          {aiEnabled && activeConnectionId && (
+            <ContextMenuItem onSelect={() => { explainWithAi() }}>
+              {t('copilot.explainQuery.action')}
+              <ContextMenuShortcut>⇧⌘E</ContextMenuShortcut>
+            </ContextMenuItem>
+          )}
         </ContextMenuContent>
       </ContextMenu>
+      {searchPanel.portal}
+      {aiEnabled && <ExplainPanel />}
     </>
   )
 }

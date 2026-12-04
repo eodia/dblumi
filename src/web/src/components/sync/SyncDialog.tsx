@@ -22,7 +22,9 @@ import {
 import { Combobox } from '@/components/ui/combobox'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useI18n } from '@/i18n'
-import { connectionsApi, type Connection } from '@/api/connections'
+import { connectionsApi, schemaQuery, type Connection, isViewType } from '@/api/connections'
+import type { DbTarget } from '@/stores/editor.store'
+import { hasDatabaseLevel } from '@/components/explorer/DbExplorer'
 import { executeSync, type SyncProgress, type SyncOptions } from '@/api/data-sync'
 import {
   ArrowRight,
@@ -55,9 +57,13 @@ type TableStatus = {
   error?: string
 }
 
+/** What the explorer's drag and drop fills in: the tables dropped, from where, to where. */
+export type SyncPreset = { source: DbTarget; target?: DbTarget | undefined; tables?: string[] | undefined }
+
 type Props = {
   open: boolean
   onOpenChange: (open: boolean) => void
+  preset?: SyncPreset | null | undefined
 }
 
 // ── Connection picker (Popover + Command) ────
@@ -122,7 +128,7 @@ function ConnectionPicker({
 
 // ── Database picker ──────────────────────────
 
-function DatabasePicker({ connectionId, value, onChange }: { connectionId: string; value: string; onChange: (db: string) => void }) {
+function DatabasePicker({ connectionId, value, fallback, onChange }: { connectionId: string; value: string; fallback?: string | null | undefined; onChange: (db: string) => void }) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const { data, isLoading } = useQuery({
@@ -149,8 +155,8 @@ function DatabasePicker({ connectionId, value, onChange }: { connectionId: strin
       <PopoverTrigger asChild>
         <Button variant="outline" role="combobox" aria-expanded={open}
           className="w-full justify-between h-7 text-[11px] font-normal">
-          {value ? (
-            <span className="truncate">{value}</span>
+          {value || fallback ? (
+            <span className="truncate">{value || fallback}</span>
           ) : (
             <span className="text-text-muted">{t('sync.database')}</span>
           )}
@@ -170,7 +176,7 @@ function DatabasePicker({ connectionId, value, onChange }: { connectionId: strin
                   onSelect={() => { onChange(db); setOpen(false) }}
                   className="text-[11px] gap-2"
                 >
-                  <Check className={cn('h-3 w-3', value === db ? 'opacity-100' : 'opacity-0')} />
+                  <Check className={cn('h-3 w-3', (value || fallback) === db ? 'opacity-100' : 'opacity-0')} />
                   {db}
                 </CommandItem>
               ))}
@@ -184,7 +190,7 @@ function DatabasePicker({ connectionId, value, onChange }: { connectionId: strin
 
 // ── Main dialog ──────────────────────────────
 
-export function SyncDialog({ open, onOpenChange }: Props) {
+export function SyncDialog({ open, onOpenChange, preset }: Props) {
   const { t } = useI18n()
 
   const [step, setStep] = useState<Step>('configure')
@@ -198,15 +204,19 @@ export function SyncDialog({ open, onOpenChange }: Props) {
   const [includeConstraints, setIncludeConstraints] = useState(false)
   const [syncMode, setSyncMode] = useState<'structure' | 'structure-data'>('structure-data')
 
+  // The tables to check when the source's list arrives (a drag and drop); all otherwise.
+  const presetTables = useRef<string[] | null>(null)
+
   // Reset all state when dialog opens
   const prevOpen = useRef(false)
   useEffect(() => {
     if (open && !prevOpen.current) {
       setStep('configure')
-      setSourceId('')
-      setTargetId('')
-      setSourceDb('')
-      setTargetDb('')
+      setSourceId(preset?.source.connectionId ?? '')
+      setTargetId(preset?.target?.connectionId ?? '')
+      setSourceDb(preset?.source.database ?? '')
+      setTargetDb(preset?.target?.database ?? '')
+      presetTables.current = preset?.tables ?? null
       setTableEntries([])
       setPrevSourceKey('')
       setTableStatuses({})
@@ -215,7 +225,7 @@ export function SyncDialog({ open, onOpenChange }: Props) {
       setSyncMode('structure-data')
     }
     prevOpen.current = open
-  }, [open])
+  }, [open, preset])
 
   const { data: connData } = useQuery({
     queryKey: ['connections'],
@@ -230,34 +240,17 @@ export function SyncDialog({ open, onOpenChange }: Props) {
   const targetConn = connections.find((c) => c.id === targetId)
   const sourceNeedsDb = sourceConn && !sourceConn.database
   const targetNeedsDb = targetConn && !targetConn.database
-
-  // Switch database before fetching schema
+  // Each side is read on its own database: nobody's connection is switched.
   const sourceReady = sourceId && (!sourceNeedsDb || sourceDb)
-  useQuery({
-    queryKey: ['switch-db', sourceId, sourceDb],
-    queryFn: () => connectionsApi.switchDatabase(sourceId, sourceDb),
-    enabled: !!sourceId && !!sourceDb && sourceNeedsDb === true,
-    staleTime: Infinity,
-  })
-  useQuery({
-    queryKey: ['switch-db', targetId, targetDb],
-    queryFn: () => connectionsApi.switchDatabase(targetId, targetDb),
-    enabled: !!targetId && !!targetDb && targetNeedsDb === true,
-    staleTime: Infinity,
-  })
 
   const { data: sourceSchema, isLoading: loadingSchema } = useQuery({
-    queryKey: ['schema', sourceId, sourceDb],
-    queryFn: () => connectionsApi.schema(sourceId),
+    ...schemaQuery(sourceId, sourceDb || null),
     enabled: !!sourceReady,
-    staleTime: 5 * 60_000,
   })
 
   const { data: targetSchema } = useQuery({
-    queryKey: ['schema', targetId, targetDb],
-    queryFn: () => connectionsApi.schema(targetId),
+    ...schemaQuery(targetId, targetDb || null),
     enabled: !!(targetId && (!targetNeedsDb || targetDb)),
-    staleTime: 5 * 60_000,
   })
 
   const sourceTables = useMemo(() => sourceSchema?.tables ?? [], [sourceSchema])
@@ -271,13 +264,17 @@ export function SyncDialog({ open, onOpenChange }: Props) {
   const [prevSourceKey, setPrevSourceKey] = useState('')
   if (sourceKey !== prevSourceKey) {
     setPrevSourceKey(sourceKey)
-    setTableEntries(sourceTables.map((t) => ({
+    const only = sourceTables.length ? presetTables.current : null
+    if (sourceTables.length) presetTables.current = null
+    const entries = sourceTables.map((t) => ({
       source: t.name,
       target: t.name,
-      checked: true,
+      checked: only ? only.includes(t.name) : true,
       columns: t.columns.length,
       type: (t.type ?? 'table') as 'table' | 'view',
-    })))
+    }))
+    // The dropped tables first: in a large database they would be lost in the list.
+    setTableEntries(only ? [...entries.filter((e) => e.checked), ...entries.filter((e) => !e.checked)] : entries)
   }
 
   const toggleTable = (source: string) =>
@@ -307,7 +304,8 @@ export function SyncDialog({ open, onOpenChange }: Props) {
       Object.fromEntries(labels.map((l) => [l, { phase: 'schema' as const, rowsInserted: 0, totalRows: 0 }])),
     )
 
-    const result = await executeSync(sourceId, targetId, mapping, { includeConstraints, includeData: syncMode === 'structure-data' }, (p) => {
+    const options: SyncOptions = { includeConstraints, includeData: syncMode === 'structure-data', sourceDatabase: sourceDb || undefined, targetDatabase: targetDb || undefined }
+    const result = await executeSync(sourceId, targetId, mapping, options, (p) => {
       if (p.phase === 'done') return
       const status: TableStatus = { phase: p.phase, rowsInserted: p.rowsInserted, totalRows: p.totalRows }
       if (p.error) status.error = p.error
@@ -316,7 +314,7 @@ export function SyncDialog({ open, onOpenChange }: Props) {
 
     if (!result.success) setGlobalError(result.error ?? '')
     setStep('done')
-  }, [canStart, sourceId, targetId, selectedEntries, includeConstraints, syncMode])
+  }, [canStart, sourceId, targetId, sourceDb, targetDb, selectedEntries, includeConstraints, syncMode])
 
   const reset = () => {
     setStep('configure')
@@ -354,8 +352,8 @@ export function SyncDialog({ open, onOpenChange }: Props) {
                   connections={syncableConnections}
                   placeholder={t('sync.selectConnection')}
                 />
-                {sourceNeedsDb && (
-                  <DatabasePicker connectionId={sourceId} value={sourceDb} onChange={setSourceDb} />
+                {sourceConn && hasDatabaseLevel(sourceConn) && (
+                  <DatabasePicker connectionId={sourceId} value={sourceDb} fallback={sourceConn.database} onChange={(db) => { setSourceDb(db); setTableEntries([]); setPrevSourceKey('') }} />
                 )}
               </div>
               <ArrowRight className="h-4 w-4 text-text-muted mt-7" />
@@ -367,8 +365,8 @@ export function SyncDialog({ open, onOpenChange }: Props) {
                   connections={syncableConnections}
                   placeholder={t('sync.selectConnection')}
                 />
-                {targetNeedsDb && (
-                  <DatabasePicker connectionId={targetId} value={targetDb} onChange={setTargetDb} />
+                {targetConn && hasDatabaseLevel(targetConn) && (
+                  <DatabasePicker connectionId={targetId} value={targetDb} fallback={targetConn.database} onChange={setTargetDb} />
                 )}
               </div>
             </div>
@@ -424,7 +422,7 @@ export function SyncDialog({ open, onOpenChange }: Props) {
                         checked={entry.checked}
                         onCheckedChange={() => toggleTable(entry.source)}
                       />
-                      {entry.type === 'view'
+                      {isViewType(entry.type)
                         ? <Eye className="h-3.5 w-3.5 text-blue-400/50" />
                         : <Table2 className="h-3.5 w-3.5 text-primary/50" />
                       }

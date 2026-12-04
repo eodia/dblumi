@@ -91,6 +91,7 @@ struct QueryBody {
     sql: Field<String>,
     description: Field<String>,
     connection_id: Field<String>,
+    database: Field<String>,
     folder: Field<String>,
     sort_order: Field<SqlValue>,
 }
@@ -105,6 +106,8 @@ fn parse_query_body(body: &Value, partial: bool) -> ApiResult<QueryBody> {
     let description = z.string(obj.get("description"), path("description"), Str { max: Some(1000), ..Str::default() }, Presence::Optional);
     let connection_id =
         z.string(obj.get("connectionId"), path("connectionId"), Str { uuid: true, ..Str::default() }, Presence::Optional);
+    let database =
+        z.string(obj.get("database"), path("database"), Str { max: Some(255), ..Str::default() }, Presence::NullableOptional);
     let folder = z.string(obj.get("folder"), path("folder"), Str { max: Some(100), ..Str::default() }, Presence::NullableOptional);
     let sort_order = z.int(obj.get("sortOrder"), path("sortOrder"), Presence::NullableOptional);
     z.finish()?;
@@ -113,6 +116,7 @@ fn parse_query_body(body: &Value, partial: bool) -> ApiResult<QueryBody> {
         sql: sql.unwrap_or(Field::Absent),
         description: description.unwrap_or(Field::Absent),
         connection_id: connection_id.unwrap_or(Field::Absent),
+        database: database.unwrap_or(Field::Absent),
         folder: folder.unwrap_or(Field::Absent),
         sort_order: sort_order.unwrap_or(Field::Absent),
     })
@@ -150,6 +154,7 @@ pub async fn create(user: AuthUser, State(state): State<AppState>, JsonBody(body
         sql: value(body.sql).unwrap_or_default(),
         description: value(body.description),
         connection_id: value(body.connection_id),
+        database: value(body.database),
         folder: value(body.folder),
         sort_order: value(body.sort_order).unwrap_or(SqlValue::Null),
     };
@@ -174,6 +179,7 @@ pub async fn update(
         sql: value(body.sql),
         description: value(body.description),
         connection_id: value(body.connection_id),
+        database: present(body.database),
         folder: present(body.folder),
         sort_order: present(body.sort_order),
     };

@@ -369,11 +369,19 @@ fn migrate_postgres(conn: &Conn) -> SqlResult<usize> {
 /// The catalog tables, parents first.
 const TABLES: &[&str] = &[
     "users",
+    "user_attributes",
     "groups",
     "user_groups",
+    "admin_rights",
     "connections",
-    "connection_groups",
+    "data_permissions",
+    "column_permissions",
+    "row_policies",
     "connection_users",
+    "connection_folders",
+    "connection_folder_items",
+    "shared_connection_folders",
+    "shared_connection_folder_items",
     "saved_queries",
     "query_groups",
     "query_users",
@@ -381,6 +389,20 @@ const TABLES: &[&str] = &[
     "collab_messages",
     "password_reset_tokens",
     "revoked_tokens",
+    "query_history",
+    "copilot_conversations",
+    "copilot_messages",
+    "scheduled_tasks",
+    "task_runs",
+    "table_looks",
+    "api_collections",
+    "api_folders",
+    "api_requests",
+    "api_environments",
+    "api_history",
+    "api_tokens",
+    "api_datasets",
+    "api_personal_vars",
 ];
 
 impl Db {
@@ -399,6 +421,10 @@ impl Db {
                 return Err(sql_error("the PostgreSQL catalog is not empty".into()));
             }
             target.transaction(|tx| {
+                // The system groups seeded by the migrations come back with the source's.
+                for table in TABLES.iter().rev() {
+                    tx.execute(&format!(r#"DELETE FROM "{table}""#), &[])?;
+                }
                 let mut copied = Vec::new();
                 for table in TABLES {
                     let columns: Vec<String> =
@@ -427,6 +453,10 @@ impl Db {
 /// `created_at` runs, statements split on `--> statement-breakpoint`, in one
 /// transaction.
 pub fn migrate(conn: &Conn) -> SqlResult<usize> {
+    migrate_up_to(conn, MIGRATIONS)
+}
+
+fn migrate_up_to(conn: &Conn, migrations: &[Migration]) -> SqlResult<usize> {
     conn.batch(
         "CREATE TABLE IF NOT EXISTS \"__drizzle_migrations\" (\n\t\t\tid SERIAL PRIMARY KEY,\n\t\t\thash text NOT NULL,\n\t\t\tcreated_at numeric\n\t\t)",
     )?;
@@ -439,7 +469,7 @@ pub fn migrate(conn: &Conn) -> SqlResult<usize> {
         .flatten();
     conn.transaction(|tx| {
         let mut applied = 0;
-        for m in MIGRATIONS {
+        for m in migrations {
             if last.is_some_and(|last| last >= m.when as f64) {
                 continue;
             }
@@ -560,6 +590,34 @@ mod tests {
         assert_eq!((port, password), (5432, vec![0x00, 0xff, 0x10]));
         assert_eq!(created_at.len(), "2026-01-01 00:00:00".len());
         assert!(target.import_sqlite(&source).is_err(), "not empty anymore");
+    }
+
+    #[test]
+    fn former_roles_become_groups_and_grants() {
+        let db = Db::open_in_memory().unwrap();
+        let before = MIGRATIONS.iter().position(|m| m.tag.starts_with("0021")).unwrap();
+        let conn = db.conn.lock().unwrap();
+        migrate_up_to(&conn, &MIGRATIONS[..before]).unwrap();
+        conn.batch(
+            "INSERT INTO users (id, email, name, role) VALUES ('a', 'a@x', 'A', 'admin'), ('e', 'e@x', 'E', 'editor'), ('v', 'v@x', 'V', 'viewer');
+             INSERT INTO groups (id, name, created_at, updated_at) VALUES ('g', 'Team', '', ''), ('t', 'Tous', '', '');
+             INSERT INTO connections (id, name, driver, created_by) VALUES ('c', 'C', 'sqlite', 'e');
+             INSERT INTO connection_groups (connection_id, group_id) VALUES ('c', 'g');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let rows = |sql: &str| conn.query_all(sql, &[], |s| s.read::<String, _>(0)).unwrap();
+        assert_eq!(rows("SELECT user_id || ':' || group_id FROM user_groups ORDER BY 1"), ["a:grp-admin", "e:grp-editors"]);
+        assert_eq!(
+            rows("SELECT group_id || ':' || right_name FROM admin_rights ORDER BY 1"),
+            ["grp-all:create_connections", "grp-editors:generate_data"]
+        );
+        assert_eq!(
+            rows("SELECT group_id || ':' || connection_id || ':' || database_name || table_name || ':' || access FROM data_permissions"),
+            ["g:c::ddl"]
+        );
+        assert_eq!(rows("SELECT name FROM groups WHERE id = 't'"), ["Tous (2)"]);
+        assert_eq!(rows("SELECT kind FROM groups ORDER BY id"), ["custom", "admin", "all", "custom", "custom"]);
     }
 
     #[test]

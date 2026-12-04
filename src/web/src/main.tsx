@@ -1,6 +1,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { TooltipProvider } from './components/ui/tooltip'
 import './styles/globals.css'
 import { App } from './App'
 
@@ -19,7 +20,9 @@ if (!root) throw new Error('Root element not found')
 createRoot(root).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <App />
+      <TooltipProvider delayDuration={400} skipDelayDuration={200}>
+        <App />
+      </TooltipProvider>
     </QueryClientProvider>
   </StrictMode>,
 )

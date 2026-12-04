@@ -23,7 +23,7 @@ import {
   RefreshCw, ArrowUp, ArrowDown, ArrowUpDown, GripVertical,
   Filter, ArrowDownUp, Plus, Trash2, Copy, Download, X,
   ChevronDown, Pencil, ClipboardCopy, CalendarIcon, ListPlus,
-  Upload, ScanSearch, Pin, PinOff, EyeOff, Eye, ArrowLeftRight, RefreshCcw, Sparkles,
+  Upload, ScanSearch, Pin, PinOff, EyeOff, Eye, ArrowLeftRight, RefreshCcw, Sparkles, History, TextCursorInput, Wand2,
 } from 'lucide-react'
 import {
   ContextMenu,
@@ -43,7 +43,7 @@ import { Calendar } from '@/components/ui/calendar'
 import { format, parseISO } from 'date-fns'
 import { fr } from 'date-fns/locale'
 import { toast } from 'sonner'
-import { connectionsApi, type DbDriver } from '@/api/connections'
+import { connectionsApi, type DbDriver, schemaQuery } from '@/api/connections'
 import { useEditorStore, type QueryColumn, type SortBy, type SortEntry, type FilterRow } from '@/stores/editor.store'
 import {
   deleteRowsStatement,
@@ -65,6 +65,9 @@ import {
 import { driverCaps } from '@/lib/drivers'
 import { runStatement } from '@/lib/run-statement'
 import { explainError } from '@/stores/copilot.store'
+import { fixQuery } from '@/api/copilot'
+import { useCopilotAssist } from '@/stores/copilot-assist.store'
+import { FixDialog, type FixProposal } from '@/components/copilot/FixDialog'
 import { SlideToConfirm } from '@/components/ui/slide-to-confirm'
 import { cn, copyText, uuid } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -86,29 +89,39 @@ import {
 } from '@/components/ui/sheet'
 import { Label } from '@/components/ui/label'
 import { ResultsPanelTabs } from '@/components/results/ResultsPanelTabs'
+import { PlanView } from '@/components/results/PlanView'
+import { ExplainButton } from '@/components/results/ExplainButton'
+import { usePlanStore } from '@/stores/plan.store'
+import { supportsPlan } from '@/lib/plan'
+import { Tip } from '@/components/ui/tooltip'
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
+import { CodeEditor } from '@/components/api/CodeEditor'
+import {
+  FILTER_OPERATORS,
+  filterHasValue,
+  filterHistoryKey,
+  filtersToText,
+  isRawFilter,
+  parseFilterText,
+  relativeTime,
+  searchFilterHistory,
+  type FilterHistoryEntry,
+} from '@/lib/table-filters'
+import { clearFilterHistory, recordFilterHistory, removeFilterHistory, useFilterHistoryStore } from '@/stores/filter-history.store'
 
 const DEFAULT_COL_W = 180
 const MIN_COL_W = 60
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 250, 500]
-
-const FILTER_OPERATORS = [
-  { value: '=', label: '=' },
-  { value: '!=', label: '!=' },
-  { value: '>', label: '>' },
-  { value: '<', label: '<' },
-  { value: '>=', label: '>=' },
-  { value: '<=', label: '<=' },
-  { value: 'LIKE', label: 'LIKE' },
-  { value: 'ILIKE', label: 'ILIKE' },
-  { value: 'IS NULL', label: 'IS NULL' },
-  { value: 'IS NOT NULL', label: 'IS NOT NULL' },
-] as const
 
 type CellRef = { rowIdx: number; colName: string }
 
 // ── Per-tab state that persists across tab switches ─
 type TabLocalState = {
   showFilter: boolean
+  /** The filter bar shows the filters as text. */
+  filterTextMode: boolean
+  /** Filter text being edited (null = the text of `filters`). */
+  filterText: string | null
   showSort: boolean
   filters: FilterRow[]
   sorts: SortEntry[]
@@ -123,7 +136,7 @@ type TabLocalState = {
 const _tabStates = new Map<string, TabLocalState>()
 
 function defaultTabState(): TabLocalState {
-  return { showFilter: false, showSort: false, filters: [], sorts: [], selected: new Set(), colWidths: {}, colOrder: null, pinnedCols: [], hiddenCols: [] }
+  return { showFilter: false, filterTextMode: false, filterText: null, showSort: false, filters: [], sorts: [], selected: new Set(), colWidths: {}, colOrder: null, pinnedCols: [], hiddenCols: [] }
 }
 
 // ── Pagination bar ───────────────────────────────
@@ -293,28 +306,145 @@ function SortableColumnHeader({ col, width, sortBy, sortMulti, onSort, onResize,
 }
 
 // ── Filter Panel ─────────────────────────────────
-function FilterPanel({ columns, filters, setFilters, onApply, onClear }: {
-  columns: QueryColumn[]; filters: FilterRow[]; setFilters: (f: FilterRow[]) => void; onApply: () => void; onClear: () => void
+/** Filters applied before on this table: search, apply, remove. */
+function FilterHistoryButton({ historyKey, onPick }: { historyKey: string; onPick: (entry: FilterHistoryEntry) => void }) {
+  const { t, locale } = useI18n()
+  const entries = useFilterHistoryStore((s) => s.byTable[historyKey]) ?? []
+  const [open, setOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const shown = searchFilterHistory(entries, search)
+  const now = Date.now()
+  return (
+    <Popover open={open} onOpenChange={(o) => { setOpen(o); if (!o) setSearch('') }}>
+      <PopoverTrigger asChild>
+        <Tip label={t('table.filterHistoryHint')}>
+          <Button variant="ghost" size="sm" className="h-7 text-xs gap-1">
+            <History className="h-3 w-3" />{t('table.filterHistory')}
+            {entries.length > 0 && <span className="ml-0.5 text-text-muted text-[10px]">{entries.length}</span>}
+          </Button>
+        </Tip>
+      </PopoverTrigger>
+      <PopoverContent className="w-[480px] p-0" align="start">
+        <Command shouldFilter={false}>
+          <CommandInput value={search} onValueChange={setSearch} placeholder={t('table.filterHistorySearch')} className="h-8 text-xs" />
+          <CommandList className="max-h-72">
+            <CommandEmpty className="py-3 text-xs text-center text-text-muted">{t('table.filterHistoryEmpty')}</CommandEmpty>
+            {shown.length > 0 && (
+              <CommandGroup>
+                {shown.map((e) => (
+                  <CommandItem key={e.at} value={String(e.at)} className="group text-xs gap-2 items-start"
+                    onSelect={() => { setOpen(false); setSearch(''); onPick(e) }}>
+                    <span className="flex-1 min-w-0 font-mono text-[11px] break-all line-clamp-3">{e.text}</span>
+                    <span className="shrink-0 text-[10px] text-text-muted whitespace-nowrap">{relativeTime(e.at, now, locale)}</span>
+                    <Tip label={t('table.filterHistoryRemove')}>
+                      <button type="button" className="shrink-0 rounded p-0.5 text-text-muted opacity-0 group-hover:opacity-100 hover:text-destructive"
+                        onClick={(ev) => { ev.stopPropagation(); removeFilterHistory(historyKey, e.at) }}>
+                        <X className="h-3 w-3" />
+                      </button>
+                    </Tip>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
+          </CommandList>
+          {entries.length > 0 && (
+            <div className="border-t border-border-subtle p-1">
+              <Button variant="ghost" size="sm" className="h-7 w-full justify-start text-xs gap-1.5 text-destructive hover:text-destructive"
+                onClick={() => { clearFilterHistory(historyKey); setSearch('') }}>
+                <Trash2 className="h-3 w-3" />{t('table.filterHistoryClear')}
+              </Button>
+            </div>
+          )}
+        </Command>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+function FilterPanel({ driver, columns, filters, setFilters, textMode, setTextMode, text, setText, historyKey, onApply, onClear }: {
+  driver: DbDriver | undefined
+  columns: QueryColumn[]; filters: FilterRow[]; setFilters: (f: FilterRow[]) => void
+  textMode: boolean; setTextMode: (on: boolean) => void
+  /** Text being edited; null = the text of `filters`. */
+  text: string | null; setText: (text: string | null) => void
+  historyKey: string | null
+  onApply: (rows: FilterRow[]) => void; onClear: () => void
 }) {
   const { t } = useI18n()
   const addFilter = () => setFilters([...filters, { column: columns[0]?.name ?? '', operator: '=', value: '' }])
   const removeFilter = (i: number) => setFilters(filters.filter((_, j) => j !== i))
   const updateFilter = (i: number, patch: Partial<FilterRow>) =>
     setFilters(filters.map((f, j) => j === i ? { ...f, ...patch } : f))
-  const noValue = (op: string) => op === 'IS NULL' || op === 'IS NOT NULL'
+  const canText = !isRedis(driver)
+  // A filter applied as raw text has no row form: it stays in text.
+  const showText = canText && (textMode || isRawFilter(filters))
+  const currentText = text ?? filtersToText(driver, filters, columns)
+  const [error, setError] = useState<'convert' | 'rows' | null>(null)
+  const recent = useFilterHistoryStore((s) => (historyKey ? s.byTable[historyKey] : undefined))
+
+  const apply = () => {
+    if (!showText) { onApply(filters); return }
+    const parsed = parseFilterText(driver, currentText, columns)
+    if (parsed.kind === 'error') { setError('convert'); return }
+    setError(null)
+    onApply(parsed.rows)
+  }
+  const applyRef = useRef(apply)
+  applyRef.current = apply
+
+  const toggleText = () => {
+    if (!showText) { setError(null); setText(null); setTextMode(true); return }
+    const parsed = parseFilterText(driver, currentText, columns)
+    if (parsed.kind !== 'rows') { setError(parsed.kind === 'raw' ? 'rows' : 'convert'); return }
+    setError(null)
+    setFilters(parsed.rows)
+    setText(null)
+    setTextMode(false)
+  }
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); onApply() }
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); applyRef.current() }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [onApply])
+  }, [])
 
   return (
     <div className="px-3 py-2 border-b border-border-subtle bg-surface space-y-2">
-      {filters.map((f, i) => (
+      {showText && (
+        <div className="space-y-1"
+          onKeyDownCapture={(e) => {
+            // Before CodeMirror, whose Ctrl+Enter inserts a line.
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); apply() }
+          }}>
+          <div className="h-[72px]">
+            <CodeEditor value={currentText} language={isMongo(driver) ? 'javascript' : 'sql'} wrap
+              placeholder={t(isMongo(driver) ? 'table.filterTextHintMongo' : 'table.filterTextHint')}
+              onChange={(v) => { setText(v); setError(null) }} />
+          </div>
+          {error && (
+            <p className="flex items-center gap-1 text-[11px] text-destructive">
+              <AlertCircle className="h-3 w-3" />{t(error === 'rows' ? 'table.filterNoRows' : 'table.filterNotConvertible')}
+            </p>
+          )}
+        </div>
+      )}
+      {!showText && filters.length === 0 && recent && recent.length > 0 && (
+        <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
+          <span className="shrink-0 text-[11px] text-text-muted">{t('table.filterRecent')}</span>
+          {recent.slice(0, 5).map((e) => (
+            <Tip key={e.at} label={e.text}>
+              <button type="button" onClick={() => onApply(e.filters)}
+                className="min-w-0 max-w-[240px] truncate rounded border border-border-subtle px-1.5 py-0.5 font-mono text-[11px] text-text-muted hover:bg-surface-overlay hover:text-foreground">
+                {e.text}
+              </button>
+            </Tip>
+          ))}
+        </div>
+      )}
+      {!showText && filters.map((f, i) => (
         <div key={i} className="flex items-center gap-1.5">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -336,24 +466,43 @@ function FilterPanel({ columns, filters, setFilters, onApply, onClear }: {
             </DropdownMenuTrigger>
             <DropdownMenuContent>
               {FILTER_OPERATORS.map((op) => (
-                <DropdownMenuItem key={op.value} className="text-xs" onClick={() => updateFilter(i, { operator: op.value })}>{op.label}</DropdownMenuItem>
+                <DropdownMenuItem key={op} className="text-xs" onClick={() => updateFilter(i, { operator: op })}>{op}</DropdownMenuItem>
               ))}
             </DropdownMenuContent>
           </DropdownMenu>
-          {!noValue(f.operator) && (
-            <Input value={f.value} onChange={(e) => updateFilter(i, { value: e.target.value })} placeholder={t('table.filterValue')} className="h-7 text-xs flex-1 min-w-[120px]"
-              onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); onApply() } }} />
+          {filterHasValue(f.operator) && (
+            <Input value={f.value} onChange={(e) => updateFilter(i, { value: e.target.value })}
+              placeholder={t(f.operator === 'IN' || f.operator === 'NOT IN' ? 'table.filterValueList' : 'table.filterValue')} className="h-7 text-xs flex-1 min-w-[120px]"
+              onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); apply() } }} />
           )}
           <Button variant="ghost" size="sm" className="h-7 w-7 p-0" onClick={() => removeFilter(i)}><X className="h-3.5 w-3.5" /></Button>
         </div>
       ))}
       <div className="flex items-center gap-2">
-        <Button variant="ghost" size="sm" className="h-7 text-xs gap-1" onClick={addFilter}><Plus className="h-3 w-3" />{t('table.addFilter')}</Button>
+        {!showText && (
+          <Button variant="ghost" size="sm" className="h-7 text-xs gap-1" onClick={addFilter}><Plus className="h-3 w-3" />{t('table.addFilter')}</Button>
+        )}
+        {canText && (
+          <Tip label={t(showText ? 'table.filterVisualModeHint' : 'table.filterTextModeHint')}>
+            <Button variant={showText ? 'secondary' : 'ghost'} size="sm" className="h-7 text-xs gap-1" onClick={toggleText}>
+              <TextCursorInput className="h-3 w-3" />{t('table.filterTextMode')}
+            </Button>
+          </Tip>
+        )}
+        {showText && (
+          <Tip label={t('table.filterCopy')}>
+            <Button variant="ghost" size="sm" className="h-7 w-7 p-0" disabled={!currentText.trim()}
+              onClick={() => { void copyText(currentText).then(() => toast.success(t('table.filterCopied'))) }}>
+              <Copy className="h-3 w-3" />
+            </Button>
+          </Tip>
+        )}
+        {historyKey && <FilterHistoryButton historyKey={historyKey} onPick={(e) => onApply(e.filters)} />}
         <div className="flex-1" />
         {filters.length > 0 && (
           <Button variant="ghost" size="sm" className="h-7 text-xs text-destructive hover:text-destructive" onClick={onClear}>{t('table.removeFilters')}</Button>
         )}
-        <Button size="sm" className="h-7 text-xs" onClick={onApply} title="Ctrl+Enter">{t('table.applyFilters')}</Button>
+        <Tip label="Ctrl+Enter"><Button size="sm" className="h-7 text-xs" onClick={apply}>{t('table.applyFilters')}</Button></Tip>
       </div>
     </div>
   )
@@ -468,7 +617,7 @@ function SortPanel({ columns, sorts, setSorts, onApply, onClear }: {
         {sorts.length > 0 && (
           <Button variant="ghost" size="sm" className="h-7 text-xs text-destructive hover:text-destructive" onClick={onClear}>{t('table.removeSorts')}</Button>
         )}
-        <Button size="sm" className="h-7 text-xs" onClick={onApply} disabled={sorts.length === 0} title="Ctrl+Enter">{t('table.applySort')}</Button>
+        <Tip label="Ctrl+Enter"><Button size="sm" className="h-7 text-xs" onClick={onApply} disabled={sorts.length === 0}>{t('table.applySort')}</Button></Tip>
       </div>
     </div>
   )
@@ -595,9 +744,9 @@ function TypedField({ col, value, onChange }: { col: QueryColumn; value: string;
     return (
       <div className="flex items-center gap-1.5">
         <Input value={value} onChange={(e) => onChange(e.target.value)} placeholder="NULL" className="h-8 text-xs font-mono flex-1" />
-        <Button type="button" variant="ghost" size="sm" className="h-8 w-8 p-0 flex-shrink-0 text-text-muted hover:text-foreground" onClick={() => onChange(uuid())} title="Générer un UUID">
+        <Tip label="Générer un UUID"><Button aria-label="Générer un UUID" type="button" variant="ghost" size="sm" className="h-8 w-8 p-0 flex-shrink-0 text-text-muted hover:text-foreground" onClick={() => onChange(uuid())}>
           <RefreshCcw className="h-3.5 w-3.5" />
-        </Button>
+        </Button></Tip>
       </div>
     )
   }
@@ -753,8 +902,10 @@ function RecordSheet({ open, mode, editRow, onClose, columns, driver, keys }: {
 
 // ── Main component ───────────────────────────────
 export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const { data: copilotInfo } = useCopilotInfo()
+  const [fixing, setFixing] = useState(false)
+  const [fixProposal, setFixProposal] = useState<(FixProposal & { tabId: string }) | null>(null)
   const { tabs, activeTabId, activeConnectionId, connectionDrivers, goToPage, setResultPageSize, reloadTab, sortByColumn, sortByMulti, executeQuery, executeSql, pendingCsvImport, setPendingCsvImport, setTabFilters } = useEditorStore()
   const tab = tabs.find((t) => t.id === activeTabId)
   const result = tab?.result
@@ -769,9 +920,14 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
 
   // Rows are identified by the primary key declared in the schema (same query
   // as the schema browser, so usually already cached).
+  const activeDatabase = useEditorStore((s) => s.activeDatabase)
+  const planEntry = usePlanStore((s) => s.byTab[activeTabId])
+  // Running the query brings the results back in front of its plan.
+  useEffect(() => {
+    if (status === 'running') usePlanStore.getState().close(activeTabId)
+  }, [status, activeTabId])
   const { data: schemaData } = useQuery({
-    queryKey: ['schema', activeConnectionId],
-    queryFn: () => connectionsApi.schema(activeConnectionId!),
+    ...schemaQuery(activeConnectionId, activeDatabase),
     enabled: !!activeConnectionId && isTableMode,
     staleTime: 5 * 60 * 1000,
     retry: 1,
@@ -1149,15 +1305,18 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
   }, [selectRect])
 
 
-  const handleApplyFilter = useCallback(() => {
+  const filterHistory = activeConnectionId && tableName ? filterHistoryKey(activeConnectionId, activeDatabase, tableName) : null
+  const handleApplyFilter = useCallback((rows: FilterRow[]) => {
     if (!tableName) return
-    const sql = filteredTableQuery(driver, tableName, filters, columns)
-    setTabFilters(filters)
+    const sql = filteredTableQuery(driver, tableName, rows, columns)
+    setTabFilters(rows)
+    setTabState({ filters: rows, filterText: null, showFilter: false })
+    if (filterHistory) recordFilterHistory(filterHistory, { text: filtersToText(driver, rows, columns), filters: rows, at: Date.now() })
     useEditorStore.getState().setSql(sql)
-    void executeQuery(true)
-    setTabState({ showFilter: false })
+    // A clause typed as text goes through the guardrail like any query.
+    void executeQuery(!isRawFilter(rows))
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filters, tableName, executeQuery, activeTabId, setTabFilters, driver, columns])
+  }, [tableName, executeQuery, activeTabId, setTabFilters, driver, columns, filterHistory])
 
   // ── Apply multi-sort ────────────────────
   const handleApplySort = useCallback(() => {
@@ -1206,6 +1365,9 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
     return offsets
   })()
 
+  // ── Execution plan (replaces the grid until closed) ──────
+  if (planEntry) return <PlanView tabId={activeTabId} entry={planEntry} driver={driver} />
+
   // ── Empty / loading / error states ──────
   if (status === 'idle' && rows.length === 0) {
     return (
@@ -1222,13 +1384,31 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
     return (
       <div className="flex flex-col h-full bg-background">
         <ResultsPanelTabs />
-        <div className="flex items-center justify-center flex-1 gap-2 text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin text-primary" /><span className="text-xs">{t('editor.running')}</span>
-        </div>
+        <RunningState label={t('editor.running')} />
       </div>
     )
   }
   if (status === 'error') {
+    const canFix = !!activeConnectionId && !!error && !!copilotInfo?.enabled && tab?.kind === 'query'
+    const startFix = async () => {
+      if (!activeConnectionId || !error || !tab) return
+      const original = (result?.executedSql ?? tab.sql).trim()
+      setFixing(true)
+      try {
+        const fix = await fixQuery({ connectionId: activeConnectionId, database: activeDatabase ?? undefined, sql: original, error, locale })
+        setFixProposal({ tabId: tab.id, original, sql: fix.sql, explanation: fix.explanation })
+      } catch (e) {
+        toast.error(t('copilot.fix.failed', { error: e instanceof Error ? e.message : String(e) }))
+      } finally {
+        setFixing(false)
+      }
+    }
+    const applyFix = (run: boolean) => {
+      if (!fixProposal) return
+      useCopilotAssist.getState().applyFix(fixProposal.original, fixProposal.sql)
+      setFixProposal(null)
+      if (run) void executeSql(fixProposal.sql, { force: false })
+    }
     return (
       <div className="flex flex-col h-full bg-background">
         <ResultsPanelTabs />
@@ -1237,6 +1417,15 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
             <AlertCircle className="h-4 w-4 text-destructive flex-shrink-0" />
             <span className="text-xs text-destructive">{error ?? t('results.error')}</span>
           </div>
+          <div className="flex items-center gap-2">
+          {canFix && (
+            <Tip label={t('copilot.fix.tooltip')}>
+              <Button size="sm" className="h-7 gap-1.5 text-xs" disabled={fixing} onClick={() => void startFix()}>
+                {fixing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wand2 className="h-3.5 w-3.5" />}
+                {fixing ? t('copilot.fix.loading') : t('copilot.fix.button')}
+              </Button>
+            </Tip>
+          )}
           {activeConnectionId && error && copilotInfo?.enabled && (
             <button
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs text-primary hover:bg-primary/10 transition-colors border border-primary/20"
@@ -1251,7 +1440,13 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
               {t('copilot.explainError.button')}
             </button>
           )}
+          </div>
         </div>
+        <FixDialog
+          proposal={fixProposal?.tabId === activeTabId ? fixProposal : null}
+          onClose={() => setFixProposal(null)}
+          onApply={applyFix}
+        />
       </div>
     )
   }
@@ -1344,7 +1539,7 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
                 <ArrowDownUp className="h-3 w-3" />{t('table.sort')}
                 {sorts.length > 0 && <span className="ml-0.5 bg-primary/20 text-primary rounded px-1 text-[10px]">{sorts.length}</span>}
               </Button>
-              {driverCaps(driver).explain && (() => {
+              {supportsPlan(driver) ? <ExplainButton /> : driverCaps(driver).explain && (() => {
                 const current = (result?.executedSql ?? tab?.sql ?? '').trim()
                 const explain = explainToggle(driver, current)
                 return (
@@ -1382,10 +1577,13 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
 
       {/* Filter panel */}
       {isTableMode && showFilter && (
-        <FilterPanel columns={columns} filters={filters}
-          setFilters={(f) => setTabState({ filters: f })} onApply={handleApplyFilter}
+        <FilterPanel driver={driver} columns={columns} filters={filters}
+          setFilters={(f) => setTabState({ filters: f })}
+          textMode={ts.filterTextMode} setTextMode={(on) => setTabState({ filterTextMode: on })}
+          text={ts.filterText} setText={(text) => setTabState({ filterText: text })}
+          historyKey={filterHistory} onApply={handleApplyFilter}
           onClear={() => {
-            setTabState({ filters: [], showFilter: false })
+            setTabState({ filters: [], filterText: null, showFilter: false })
             setTabFilters([])
             if (!tableName) return
             useEditorStore.getState().setSql(tableQuery(driver, tableName))
@@ -1422,7 +1620,7 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
                       isPinned={pinnedCols.includes(col.name)}
                       hiddenCount={hiddenCols.length}
                       {...(pinnedLeftOffsets[col.name] !== undefined ? { stickyLeft: pinnedLeftOffsets[col.name] } : {})}
-                      onAddFilter={() => setTabState({ filters: [...getTabState().filters, { column: col.name, operator: '=', value: '' }], showFilter: true, showSort: false })}
+                      onAddFilter={() => setTabState({ filters: [...getTabState().filters, { column: col.name, operator: '=', value: '' }], filterText: null, filterTextMode: false, showFilter: true, showSort: false })}
                       onPin={() => togglePin(col.name)}
                       onHide={() => hideCol(col.name)}
                       onFitWidth={() => fitColWidth(col.name)}
@@ -1637,7 +1835,7 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
                             const op = val === null ? 'IS NULL' : '='
                             const filterValue = val === null ? '' : typeof val === 'object' ? JSON.stringify(val) : String(val)
                             const ts = getTabState()
-                            setTabState({ filters: [...ts.filters, { column: colName, operator: op, value: filterValue }], showFilter: true, showSort: false })
+                            setTabState({ filters: [...ts.filters, { column: colName, operator: op, value: filterValue }], filterText: null, showFilter: true, showSort: false })
                           }}>
                             <Filter className="h-3.5 w-3.5" />
                             {t('ctx.addAsFilter')}
@@ -1711,6 +1909,55 @@ export function ResultsTable({ onOpenCopilot }: { onOpenCopilot?: () => void }) 
           />
         </DialogContent>
       </Dialog>
+    </div>
+  )
+}
+
+const GHOST_WIDTHS = [18, 26, 14, 22, 30, 16]
+
+/** A query on its way: a ghost grid under a card with the elapsed time. */
+function RunningState({ label }: { label: string }) {
+  const [elapsed, setElapsed] = useState(0)
+  useEffect(() => {
+    const start = performance.now()
+    const id = window.setInterval(() => setElapsed(performance.now() - start), 100)
+    return () => window.clearInterval(id)
+  }, [])
+  const seconds = elapsed / 1000
+  const time = seconds < 60 ? `${seconds.toFixed(1)} s` : `${Math.floor(seconds / 60)} min ${String(Math.floor(seconds % 60)).padStart(2, '0')} s`
+
+  return (
+    <div className="relative flex flex-1 flex-col overflow-hidden" role="status" aria-live="polite">
+      <div className="relative h-0.5 w-full overflow-hidden bg-primary/10">
+        <div className="run-progress absolute inset-y-0 left-0 w-1/4 rounded-full bg-gradient-to-r from-transparent via-primary to-transparent" />
+      </div>
+      <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0.5 bottom-0 overflow-hidden [mask-image:linear-gradient(to_bottom,black_10%,transparent_90%)]">
+        <div className="flex h-8 items-center gap-6 border-b border-border-subtle bg-surface/40 px-4">
+          {GHOST_WIDTHS.map((w, i) => <div key={i} className="h-2 rounded-full bg-text-muted/30" style={{ width: `${w * 4}px` }} />)}
+        </div>
+        {Array.from({ length: 14 }, (_, row) => (
+          <div key={row} className="flex h-7 items-center gap-6 border-b border-border-subtle/50 px-4">
+            {GHOST_WIDTHS.map((w, i) => (
+              <div
+                key={i}
+                className="run-ghost h-1.5 rounded-full bg-text-muted/20"
+                style={{ width: `${(w - 4 + ((row * 7 + i * 5) % 9)) * 4}px`, animationDelay: `${(row * 80 + i * 40) % 1600}ms` }}
+              />
+            ))}
+          </div>
+        ))}
+      </div>
+      <div className="relative m-auto flex items-center gap-3 rounded-xl border border-border-subtle bg-card/90 px-5 py-3 shadow-xl shadow-black/30 backdrop-blur-sm">
+        <span className="relative flex h-8 w-8 items-center justify-center">
+          <span className="absolute inset-0 rounded-full border-2 border-primary/15" />
+          <span className="absolute inset-0 animate-spin rounded-full border-2 border-transparent border-t-primary" />
+          <span className="h-2 w-2 animate-pulse rounded-full bg-primary shadow-[0_0_12px] shadow-primary" />
+        </span>
+        <span className="flex flex-col">
+          <span className="text-sm font-medium text-foreground">{label}</span>
+          <span className="font-mono text-[11px] tabular-nums text-text-muted">{time}</span>
+        </span>
+      </div>
     </div>
   )
 }

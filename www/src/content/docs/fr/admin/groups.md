@@ -1,21 +1,26 @@
 ---
-title: Groupes & permissions
+title: Groupes
 ---
 
-Les groupes permettent de partager des connexions et requetes avec plusieurs utilisateurs a la fois.
+Les groupes portent les [droits](/dblumi/fr/features/permissions/) : droits d’administration et accès aux données s’accordent à des groupes, jamais à un utilisateur à la fois, et s’additionnent d’un groupe à l’autre.
 
-## Creer un groupe
+## Les groupes système
 
-Allez dans **Parametres → Administration → Groupes** et cliquez sur **Nouveau groupe**. Donnez-lui un nom.
+- **Administrateurs** — tous les droits et un accès complet aux connexions partagées. Seul un administrateur en change les membres.
+- **Tous** — chaque utilisateur en fait partie ; ses membres ne se modifient pas.
 
-## Ajouter des membres
+Ils se renomment mais ne se suppriment pas.
 
-Ouvrez un groupe et ajoutez des utilisateurs par nom ou email.
+## Créer un groupe
+
+Les utilisateurs qui ont le droit **Gérer les utilisateurs** vont dans **Administration › Groupes** et cliquent sur **Nouveau groupe** : un nom, une description facultative, une couleur. Donnez-lui ensuite des droits et des accès aux données dans **Administration › Permissions**.
+
+## Les membres
+
+Cliquez sur le nombre de membres d’un groupe pour ajouter des utilisateurs par nom ou e-mail, ou en retirer. Les groupes d’un utilisateur se règlent aussi depuis **Administration › Utilisateurs**, ou viennent de votre fournisseur d’identité avec [`OIDC_GROUPS_CLAIM`](/dblumi/fr/self-hosting/auth-sso/).
 
 ## Partager avec un groupe
 
-Lors du partage d'une connexion ou d'une requete sauvegardee, selectionnez **Groupes** et choisissez le groupe concerne. Tous les membres actuels et futurs du groupe obtiennent l'acces automatiquement.
+En partageant une connexion, choisissez des groupes sous **Groupes** : chacun reçoit un accès **Complet** à la connexion, à affiner dans **Administration › Permissions**. Retirer un groupe du partage supprime tous ses droits sur la connexion. Les requêtes enregistrées se partagent aussi avec des groupes.
 
-## Visibilite admin
-
-Les admins voient tous les groupes. Les utilisateurs normaux ne voient que les groupes auxquels ils appartiennent.
+Supprimer un groupe retire ses appartenances, ses droits et ses permissions sur les données.

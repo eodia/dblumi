@@ -158,3 +158,21 @@ async fn pg_sessions_and_introspection() {
     run(&pool, &format!("DROP TABLE {table}")).await.unwrap();
     pool.end();
 }
+
+/// Runs only with `DBLUMI_TEST_PG_URL`.
+#[tokio::test]
+async fn pg_activity_lists_and_ends_sessions() {
+    use dblumi_driver::activity::SessionAction;
+    let Some(pool) = pool().await else { return };
+    let mut other = pool.session().await.unwrap();
+    let pid = other.query("SELECT pg_backend_pid() AS id", &[]).await.unwrap().rows[0]["id"].to_string();
+    let activity = pool.activity().await.unwrap();
+    assert!(activity.supported && activity.can_cancel && activity.can_kill);
+    assert!(activity.sessions.iter().any(|s| s.id == pid), "{activity:?}");
+    assert_eq!(pool.end_session("1;SELECT 1", SessionAction::Kill).await.unwrap_err().code.as_deref(), Some("INVALID_ID"));
+    pool.end_session(&pid, SessionAction::Cancel).await.unwrap();
+    pool.end_session(&pid, SessionAction::Kill).await.unwrap();
+    assert!(other.query("SELECT 1", &[]).await.is_err());
+    other.close(true).await;
+    pool.end();
+}

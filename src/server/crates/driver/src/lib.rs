@@ -54,12 +54,14 @@
 //!   returns [`DriverError::unsupported`]. The engine only calls them for
 //!   drivers whose [`DriverSupport`] flag (or Node route branch) says so.
 
+pub mod activity;
 pub mod dump;
 pub mod error;
 pub mod executor;
 pub mod guardrail;
 pub mod scan;
 pub mod schema;
+pub mod structure;
 pub mod types;
 pub mod value;
 
@@ -201,6 +203,20 @@ pub trait DriverPool: Send + Sync + 'static {
         Err(DriverError::unsupported("Introspection de fonctions", self.kind()))
     }
 
+    /// Detailed structure of one table for the structure editor (columns,
+    /// primary key, indexes, foreign keys, triggers). `schema` is `None` for
+    /// the default one (pg `public`, mssql `dbo`, the Oracle user, the MySQL
+    /// current database). A missing table is a `NOT_FOUND` error.
+    async fn table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        target: Option<&str>,
+    ) -> DriverResult<structure::TableStructure> {
+        let _ = (schema, table, target);
+        Err(DriverError::unsupported("Structure de table", self.kind()))
+    }
+
     /// Databases (or catalogs/schemas) offered by the database switcher
     /// (`GET /:id/databases`); values must be accepted back by switch-database.
     /// Never called for SQLite.
@@ -216,11 +232,40 @@ pub trait DriverPool: Send + Sync + 'static {
         Err(DriverError::unsupported("Création de base", self.kind()))
     }
 
+    /// `DROP DATABASE`, from the connection's own database (never `name`): the
+    /// name comes from [`DriverPool::list_databases`]. Its sessions are ended
+    /// first where the server allows it. Same drivers as `create_database`.
+    async fn drop_database(&self, name: &str) -> DriverResult<()> {
+        let _ = name;
+        Err(DriverError::unsupported("Suppression de base", self.kind()))
+    }
+
+    /// Renames `from` (taken from [`DriverPool::list_databases`], never the
+    /// connection's own) to `to` (validated like `create_database`). PostgreSQL
+    /// and SQL Server only: MySQL has no `RENAME DATABASE`.
+    async fn rename_database(&self, from: &str, to: &str) -> DriverResult<()> {
+        let _ = (from, to);
+        Err(DriverError::unsupported("Renommage de base", self.kind()))
+    }
+
     /// `GET /:id/stats` body (`getDbStats`): usually
     /// `{version, encoding, timezone, sizePretty, sizeBytes}`.
     async fn stats(&self, target: Option<&str>) -> DriverResult<Value> {
         let _ = target;
         Err(DriverError::unsupported("Statistiques", self.kind()))
+    }
+
+    /// Sessions and lock waits of the server (`GET /:id/activity`). The default
+    /// reads them with SQL on a [`DriverPool::session`] for the drivers
+    /// [`activity::capabilities`] supports, else answers `supported: false`.
+    async fn activity(&self) -> DriverResult<activity::Activity> {
+        activity::read(self).await
+    }
+
+    /// Cancels the running query of / ends the session `id` of the server
+    /// (never the one running the statement).
+    async fn end_session(&self, id: &str, action: activity::SessionAction) -> DriverResult<()> {
+        activity::end(self, id, action).await
     }
 
     /// One table/collection/pattern of `POST /:id/dump` (parts are joined with

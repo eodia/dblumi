@@ -22,6 +22,7 @@ pub struct SavedQueryRow {
     pub folder: Option<String>,
     pub sort_order: SqlValue,
     pub connection_id: Option<String>,
+    pub database: Option<String>,
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
@@ -29,7 +30,7 @@ pub struct SavedQueryRow {
 
 /// `sq.` prefixed so that the columns read the same from a join.
 const COLUMNS: &str =
-    "sq.id, sq.name, sq.sql, sq.description, sq.folder, sq.sort_order, sq.connection_id, sq.created_by, sq.created_at, sq.updated_at";
+    "sq.id, sq.name, sq.sql, sq.description, sq.folder, sq.sort_order, sq.connection_id, sq.created_by, sq.created_at, sq.updated_at, sq.database";
 
 impl SavedQueryRow {
     fn from_row(s: &Statement) -> SqlResult<Self> {
@@ -44,6 +45,7 @@ impl SavedQueryRow {
             created_by: s.read(7)?,
             created_at: s.read(8)?,
             updated_at: s.read(9)?,
+            database: s.read(10)?,
         })
     }
 }
@@ -75,6 +77,9 @@ pub fn view(
     }
     if let Some(c) = &row.connection_id {
         m.insert("connectionId".into(), c.clone().into());
+    }
+    if let Some(d) = &row.database {
+        m.insert("database".into(), d.clone().into());
     }
     if let Some(f) = &row.folder {
         m.insert("folder".into(), f.clone().into());
@@ -108,8 +113,11 @@ fn strings(values: &[String]) -> Vec<SqlValue> {
     values.iter().map(|v| SqlValue::from(v.as_str())).collect()
 }
 
+/// The user's groups, the implicit "all" group included.
 fn user_group_ids(c: &Conn, user_id: &str) -> SqlResult<Vec<String>> {
-    c.query_all("SELECT group_id FROM user_groups WHERE user_id = ?", params![user_id], |s| s.read::<String, _>(0))
+    let mut ids = c.query_all("SELECT group_id FROM user_groups WHERE user_id = ?", params![user_id], |s| s.read::<String, _>(0))?;
+    ids.push(dblumi_base::decide::ALL_GROUP.to_string());
+    Ok(ids)
 }
 
 /// `checkCollaborator`: shared with the user, or one of their groups, as collaborative.
@@ -277,6 +285,7 @@ pub struct NewSavedQuery {
     pub sql: String,
     pub description: Option<String>,
     pub connection_id: Option<String>,
+    pub database: Option<String>,
     pub folder: Option<String>,
     pub sort_order: SqlValue,
 }
@@ -285,9 +294,9 @@ pub fn create(c: &Conn, data: NewSavedQuery, user_id: &str) -> SqlResult<Option<
     let now = time::now_iso();
     let id = uuid::Uuid::new_v4().to_string();
     c.execute(
-        "INSERT INTO saved_queries (id, name, sql, description, connection_id, folder, sort_order, created_by, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-        params![id.as_str(), data.name, data.sql, data.description, data.connection_id, data.folder, data.sort_order, user_id, now],
+        "INSERT INTO saved_queries (id, name, sql, description, connection_id, folder, sort_order, created_by, created_at, updated_at, database)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+        params![id.as_str(), data.name, data.sql, data.description, data.connection_id, data.folder, data.sort_order, user_id, now, data.database],
     )?;
     find_owned(c, &id, user_id)
 }
@@ -298,6 +307,8 @@ pub struct SavedQueryUpdate {
     pub sql: Option<String>,
     pub description: Option<String>,
     pub connection_id: Option<String>,
+    /// `null` clears it: the query then runs on the connection's database.
+    pub database: Option<Field<String>>,
     pub folder: Option<Field<String>>,
     pub sort_order: Option<Field<SqlValue>>,
 }
@@ -339,6 +350,10 @@ pub fn update(c: &Conn, id: &str, data: SavedQueryUpdate, user_id: &str) -> SqlR
     if let Some(connection_id) = data.connection_id {
         sets.push("connection_id = ?");
         p.push(connection_id.into());
+    }
+    if let Some(database) = data.database {
+        sets.push("database = ?");
+        p.push(field_value(database));
     }
     if let Some(folder) = data.folder {
         sets.push("folder = ?");
@@ -529,5 +544,39 @@ mod tests {
         assert_eq!(page(vec![1, 2, 3], 0), (vec![], true));
         assert_eq!(page(vec![1, 2, 3], -1), (vec![1, 2], true));
         assert_eq!(page(vec![1, 2, 3], -5), (vec![], true));
+    }
+
+    #[tokio::test]
+    async fn keeps_the_database_of_a_saved_query() {
+        use super::*;
+        let db = dblumi_base::db::Db::open_test();
+        let saved = db
+            .call(|c| {
+                c.execute("INSERT INTO users (id, email, name, role) VALUES ('u', 'u@x', 'U', 'editor')", &[])?;
+                let new = |database: Option<&str>| NewSavedQuery {
+                    name: "Q".into(),
+                    sql: "select 1".into(),
+                    description: None,
+                    connection_id: None,
+                    database: database.map(Into::into),
+                    folder: None,
+                    sort_order: SqlValue::Null,
+                };
+                let scoped = create(c, new(Some("sales")), "u")?.unwrap();
+                let plain = create(c, new(None), "u")?.unwrap();
+                let cleared = update(
+                    c,
+                    &scoped.id,
+                    SavedQueryUpdate { database: Some(Field::Null), ..SavedQueryUpdate::default() },
+                    "u",
+                )?
+                .unwrap();
+                Ok((view(&scoped, None, None, None, None), view(&plain, None, None, None, None), cleared))
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.0["database"], "sales");
+        assert!(saved.1.get("database").is_none());
+        assert!(saved.2.get("database").is_none());
     }
 }

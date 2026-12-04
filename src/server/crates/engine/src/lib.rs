@@ -19,12 +19,19 @@
 // Handlers return axum Response as their error type.
 #![allow(clippy::result_large_err)]
 
+pub mod activity;
 pub mod catalog;
 pub mod connections;
 pub mod exec;
+pub mod guard;
+pub mod history;
+pub mod looks;
 pub mod manager;
+pub mod plan;
 pub mod query;
 pub mod registry;
+pub mod structure;
+pub mod tunnel;
 pub mod zod;
 
 #[cfg(test)]
@@ -40,7 +47,7 @@ pub use catalog::{
 };
 pub use dblumi_driver;
 pub use exec::{
-    error_message, fetch_schema, get_pool, live_database_of, pool_of, prepare, release, release_all, resolve, run_batch,
+    error_message, fetch_schema, get_pool, live_database_of, pool_of, prepare, release, release_all, resolve, resolve_in, run_batch, statement_pool,
     run_sql, run_statement, ResolvedConnection,
 };
 pub use manager::{manager, ConnectionManager};
@@ -48,12 +55,12 @@ pub use query::{sse_event, sse_response, SseSender};
 pub use registry::driver_for;
 
 /// Driver names in the order of `DB_DRIVERS` (zod enum messages).
-pub const DRIVER_NAMES: [&str; 9] =
-    ["postgresql", "mysql", "oracle", "sqlite", "trino", "mongodb", "mssql", "snowflake", "redis"];
+pub const DRIVER_NAMES: [&str; 10] =
+    ["postgresql", "mysql", "oracle", "sqlite", "trino", "mongodb", "mssql", "snowflake", "redis", "http"];
 
-/// `/api/v1/connections/...` and `/api/v1/query/...`.
+/// `/api/v1/connections/...`, `/api/v1/query/...` and `/api/v1/history/...`.
 pub fn routes() -> Router<AppState> {
-    Router::new().merge(connections::routes()).merge(query::routes())
+    Router::new().merge(connections::routes()).merge(activity::routes()).merge(query::routes()).merge(history::routes()).merge(looks::routes()).merge(plan::route::routes()).merge(structure::routes())
 }
 
 /// The Node `problem(status, title)` body (never masked, unlike `ApiError`).

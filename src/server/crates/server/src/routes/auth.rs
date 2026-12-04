@@ -11,6 +11,7 @@ use chrono::{Duration, Utc};
 use dblumi_base::{
     auth::AuthUser,
     db::{SqlResult, Statement},
+    decide,
     error::ApiResult,
     jwt, mailer, params, password, time,
     validate::{JsonBody, Validator},
@@ -27,14 +28,13 @@ struct UserRow {
     email: String,
     name: String,
     password_hash: Option<String>,
-    role: String,
     avatar_url: Option<String>,
     language: Option<String>,
     created_at: String,
 }
 
 impl UserRow {
-    const COLUMNS: &'static str = "id, email, name, password_hash, role, avatar_url, language, created_at";
+    const COLUMNS: &'static str = "id, email, name, password_hash, avatar_url, language, created_at";
 
     fn from_row(s: &Statement) -> SqlResult<Self> {
         Ok(Self {
@@ -42,24 +42,26 @@ impl UserRow {
             email: s.read(1)?,
             name: s.read(2)?,
             password_hash: s.read(3)?,
-            role: s.read(4)?,
-            avatar_url: s.read(5)?,
-            language: s.read(6)?,
-            created_at: s.read(7)?,
+            avatar_url: s.read(4)?,
+            language: s.read(5)?,
+            created_at: s.read(6)?,
         })
     }
 
-    fn json(&self) -> Value {
-        json!({
+    fn json(&self, rights: Value) -> Value {
+        let mut out = json!({
             "id": self.id,
             "email": self.email,
             "name": self.name,
-            "role": self.role,
             "avatarUrl": self.avatar_url,
             "language": self.language.as_deref().unwrap_or("fr"),
             "createdAt": self.created_at,
             "hasPassword": self.password_hash.is_some(),
-        })
+        });
+        if let (Some(o), Value::Object(r)) = (out.as_object_mut(), rights) {
+            o.extend(r);
+        }
+        out
     }
 }
 
@@ -76,11 +78,30 @@ fn with_cookie(status: StatusCode, cookie: String, body: Value) -> Response {
     (status, [(header::SET_COOKIE, cookie)], Json(body)).into_response()
 }
 
-fn session(state: &AppState, user: &UserRow, status: StatusCode) -> Response {
+/// `{ isAdmin, rights, groups }`: what the user's groups give them.
+async fn rights_json(state: &AppState, user_id: &str) -> ApiResult<Value> {
+    let uid = user_id.to_string();
+    state
+        .db
+        .call(move |c| {
+            let principal = decide::principal(c, &uid)?.unwrap_or_default();
+            let groups = c
+                .query_all("SELECT id, name, kind FROM groups", &[], |s| {
+                    Ok((s.read::<String, _>(0)?, (s.read::<String, _>(1)?, s.read::<String, _>(2)?)))
+                })?
+                .into_iter()
+                .collect();
+            Ok(decide::principal_json(&principal, &groups))
+        })
+        .await
+}
+
+async fn session(state: &AppState, user: &UserRow, status: StatusCode) -> ApiResult<Response> {
     let now = Utc::now();
-    let token = jwt::sign(&state.config.jwt_secret, &user.id, &user.email, &user.role, now);
+    let token = jwt::sign(&state.config.jwt_secret, &user.id, &user.email, now);
     let cookie = jwt::token_cookie(&token, jwt::expires_at(now));
-    with_cookie(status, cookie, json!({ "user": user.json(), "token": token }))
+    let rights = rights_json(state, &user.id).await?;
+    Ok(with_cookie(status, cookie, json!({ "user": user.json(rights), "token": token })))
 }
 
 fn sha256_hex(text: &str) -> String {
@@ -109,7 +130,6 @@ pub async fn register(State(state): State<AppState>, JsonBody(body): JsonBody) -
         email,
         name,
         password_hash: Some(password_hash),
-        role: String::new(),
         avatar_url: None,
         language: Some(language),
         created_at: time::now_iso(),
@@ -122,24 +142,28 @@ pub async fn register(State(state): State<AppState>, JsonBody(body): JsonBody) -
         user.language.clone(),
         user.created_at.clone(),
     );
-    // The first account becomes admin.
-    let role = state
+    // The first account joins the administrators.
+    state
         .db
         .call(move |c| {
             c.transaction(|tx| {
                 let total = tx.query_opt("SELECT count(*) FROM users", &[], |s| s.read::<i64, _>(0))?.unwrap_or(0);
-                let role = if total == 0 { "admin" } else { "viewer" };
                 tx.execute(
-                    "INSERT INTO users (id, email, name, password_hash, role, language, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                    params![id, email, name, hash, role, lang, now],
+                    "INSERT INTO users (id, email, name, password_hash, language, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![id.as_str(), email, name, hash, lang, now],
                 )?;
-                Ok(role.to_string())
+                if total == 0 {
+                    tx.execute(
+                        "INSERT INTO user_groups (user_id, group_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+                        params![id.as_str(), decide::ADMIN_GROUP],
+                    )?;
+                }
+                Ok(())
             })
         })
         .await?;
-    let user = UserRow { role, ..user };
-    Ok(session(&state, &user, StatusCode::CREATED))
+    session(&state, &user, StatusCode::CREATED).await
 }
 
 // ── POST /login ───────────────────────────────
@@ -156,7 +180,7 @@ pub async fn login(State(state): State<AppState>, JsonBody(body): JsonBody) -> A
     if !password::verify_async(hash, pw.unwrap()).await {
         return Err(invalid());
     }
-    Ok(session(&state, &user, StatusCode::OK))
+    session(&state, &user, StatusCode::OK).await
 }
 
 // ── POST /logout ──────────────────────────────
@@ -185,10 +209,11 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
 // ── GET /me ───────────────────────────────────
 
 pub async fn me(State(state): State<AppState>, user: AuthUser) -> ApiResult<Json<Value>> {
-    let row = find_user(&state, "id", user.id)
+    let row = find_user(&state, "id", user.id.clone())
         .await?
         .ok_or_else(|| ApiError::new(404, "Utilisateur introuvable."))?;
-    Ok(Json(json!({ "user": row.json() })))
+    let rights = rights_json(&state, &user.id).await?;
+    Ok(Json(json!({ "user": row.json(rights) })))
 }
 
 // ── PATCH /language ───────────────────────────

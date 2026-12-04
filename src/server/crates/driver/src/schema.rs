@@ -3,7 +3,8 @@
 //!
 //! They take rows as the Node code saw them (objects keyed by the SQL aliases
 //! `table_name`, `column_name`, `data_type`, `is_nullable`, `is_primary_key`,
-//! `table_type`, `table_comment` / `index_name`, `is_unique` /
+//! `table_type` (`BASE TABLE`, `VIEW`, `MATERIALIZED VIEW`), `table_comment`,
+//! optional `table_schema` / `index_name`, `is_unique` /
 //! `constraint_name`, `referenced_schema`, `referenced_table`,
 //! `referenced_column`, `on_delete`, `on_update`), so a driver only has to run
 //! its catalog queries and hand the rows over.
@@ -49,18 +50,26 @@ pub fn group_by_table(rows: &[Row]) -> TableMap {
         let i = match map.index.get(&name) {
             Some(i) => *i,
             None => {
-                let is_view = row.get("table_type").and_then(Value::as_str) == Some("VIEW");
+                let kind = match row.get("table_type").and_then(Value::as_str) {
+                    Some("VIEW") => SchemaItemType::View,
+                    Some("MATERIALIZED VIEW") => SchemaItemType::MaterializedView,
+                    _ => SchemaItemType::Table,
+                };
                 let comment = match row.get("table_comment") {
                     None | Some(Value::Null) => String::new(),
                     Some(v) => js_string(v),
                 };
                 map.tables.push(SchemaItem {
                     name: name.clone(),
-                    kind: if is_view { SchemaItemType::View } else { SchemaItemType::Table },
+                    kind,
                     comment,
                     columns: vec![],
                     indexes: vec![],
                     foreign_keys: vec![],
+                    schema: match row.get("table_schema") {
+                        Some(Value::String(s)) => Some(s.clone()),
+                        _ => None,
+                    },
                 });
                 map.index.insert(name, map.tables.len() - 1);
                 map.tables.len() - 1

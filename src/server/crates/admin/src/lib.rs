@@ -2,6 +2,7 @@
 //! and `src/api/src/routes/sharing.ts`.
 
 mod admin;
+mod perms;
 mod sharing;
 mod zod;
 
@@ -13,7 +14,7 @@ use dblumi_base::{
 use serde_json::{json, Value};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().merge(admin::routes()).merge(sharing::routes())
+    Router::new().merge(admin::routes()).merge(perms::routes()).merge(sharing::routes())
 }
 
 /// `{ id, name, color }`, the short form of a group.

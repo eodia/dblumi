@@ -212,7 +212,7 @@ async fn new_user_is_created_as_viewer_and_signed_in() {
     assert_eq!((name.as_str(), role.as_str()), ("Jane Doe", "viewer"));
     assert_eq!((provider_name.as_deref(), provider_id.as_deref(), language.as_deref()), (Some("keycloak"), Some("kc-1"), Some("fr")));
     let claims = session_claims(&r);
-    assert_eq!((claims.sub, claims.email, claims.role), (id.clone(), "jane@corp.com".into(), "viewer".into()));
+    assert_eq!((claims.sub, claims.email), (id.clone(), "jane@corp.com".into()));
 
     // Signing in again finds the account by its Keycloak id.
     let r = callback(&app).await;
@@ -232,7 +232,7 @@ async fn existing_account_is_linked_only_with_a_verified_email() {
     let r = callback(&app).await;
     assert_eq!(r.location.as_deref(), Some("http://app.test/"));
     let claims = session_claims(&r);
-    assert_eq!((claims.sub.as_str(), claims.role.as_str()), ("u-admin", "admin"));
+    assert_eq!(claims.sub.as_str(), "u-admin");
     let (_, name, _, provider_name, provider_id, _) = user_row(&db, "admin@corp.com").await.unwrap();
     assert_eq!((name.as_str(), provider_name.as_deref(), provider_id.as_deref()), ("Existing", Some("keycloak"), Some("kc-2")));
 }
@@ -272,4 +272,48 @@ async fn unreachable_discovery_is_a_500() {
     let r = get_uri(&app, "/api/v1/auth/keycloak", None).await;
     assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(r.body["title"], "Internal server error");
+}
+
+#[tokio::test]
+async fn groups_claim_maps_idp_groups_by_name() {
+    let (issuer, provider) =
+        fake_provider(json!({ "sub": "kc-9", "email": "g@corp.com", "email_verified": true, "groups": ["/Sales", "Unknown"] })).await;
+    let db = Db::open_test();
+    let mut config = Config::for_tests();
+    config.base_url = "http://app.test".into();
+    config.keycloak_issuer = Some(issuer);
+    config.keycloak_client_id = Some("dblumi".into());
+    config.keycloak_client_secret = Some("s3cret".into());
+    config.oidc_groups_claim = Some("groups".into());
+    let app = dblumi_oauth::routes().with_state(AppState::new(config, db.clone()));
+    db.call(|c| {
+        for (id, name) in [("g-sales", "Sales"), ("g-ops", "Ops")] {
+            c.execute(
+                "INSERT INTO groups (id, name, kind, created_at, updated_at) VALUES (?, ?, 'custom', '', '')",
+                params![id, name],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let groups = |db: Db| async move {
+        db.call(|c| {
+            c.query_all(
+                "SELECT ug.group_id FROM user_groups ug JOIN users u ON u.id = ug.user_id WHERE u.email = 'g@corp.com' ORDER BY 1",
+                &[],
+                |s| s.read::<String, _>(0),
+            )
+        })
+        .await
+        .unwrap()
+    };
+
+    let r = callback(&app).await;
+    assert_eq!(r.location.as_deref(), Some("http://app.test/"));
+    assert_eq!(groups(db.clone()).await, ["g-sales"]);
+
+    provider.lock().unwrap().profile["groups"] = json!(["Ops"]);
+    callback(&app).await;
+    assert_eq!(groups(db.clone()).await, ["g-ops"]);
 }

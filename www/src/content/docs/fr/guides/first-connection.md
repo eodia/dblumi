@@ -6,11 +6,13 @@ Une fois dblumi lance, connectez-le a votre base de donnees.
 
 ## Ajouter une connexion
 
-1. Cliquez sur **Nouvelle connexion** dans la barre laterale
-2. Sélectionnez votre pilote : **PostgreSQL**, **MySQL**, **Oracle**, **SQL Server**, **SQLite**, **Trino**, **Snowflake**, **MongoDB** ou **Redis**
+1. Cliquez sur **+** en haut de l'explorateur : la fenêtre de connexion s'ouvre
+2. Sélectionnez votre pilote dans sa barre latérale : **PostgreSQL**, **MySQL**, **Oracle**, **SQL Server**, **SQLite**, **Trino**, **Snowflake**, **MongoDB** ou **Redis** (coller une connection string le sélectionne pour vous). Son groupe **API** crée une [collection d'API](/dblumi/fr/features/api-client/) ou en importe une
 3. Renseignez les details de connexion : hote, port, nom de la base, identifiant, mot de passe
 4. Etiquetez l'environnement : `prod`, `staging`, `dev` ou `local`
 5. Cliquez sur **Tester la connexion** pour verifier, puis **Enregistrer**
+
+Dans l'explorateur, le picto de la connexion porte son environnement en pastille en bas à gauche (rouge pour `prod`, orange pour `staging`, bleu pour `dev`). Il est grisé avec un signe pause quand la connexion échoue, et porte un signe lecture en bas à droite quand vos permissions ne permettent que de lire.
 
 Pour **Trino**, le port par defaut est `8080` et le champ base de donnees porte la cible : `hive` pour un catalogue, `hive/default` pour un catalogue et un schema.
 
@@ -42,9 +44,27 @@ SET session:abc "une valeur" EX 3600
 
 Redis n'a pas de tables : l'explorateur de schéma liste les préfixes de clés (`user:*`, `session:*`), et en ouvrir un affiche une ligne par clé avec son type, son TTL, sa taille et — pour les chaînes — sa valeur. Dans cette grille, vous pouvez renommer une clé, changer son TTL, modifier une valeur texte, insérer des clés texte et supprimer des clés. `FLUSHDB`, `FLUSHALL` et les commandes d'administration demandent une confirmation ; `KEYS` prévient qu'il bloque le serveur. `SUBSCRIBE` et `MONITOR` ne sont pas supportés (leur flux ne s'arrête jamais) ; `MULTI … EXEC`, `SELECT` et les commandes bloquantes comme `BLPOP` s'exécutent sur une connexion dédiée.
 
+## Tunnel SSH
+
+Quand la base n'écoute que sur un réseau privé, passez par un serveur SSH (un bastion) qui la voit. Dans le formulaire de connexion, activez **Utiliser un tunnel SSH**, renseignez l'hôte, le port (`22` par défaut) et l'utilisateur SSH, puis choisissez l'authentification :
+
+- **Mot de passe** : le mot de passe du compte SSH.
+- **Clé privée** : collez la clé (format OpenSSH ou PEM) ou chargez-la depuis un fichier, avec sa phrase de passe si elle en a une.
+
+L'hôte et le port au-dessus du tunnel restent ceux de la base *vus depuis le serveur SSH* : souvent `localhost` ou une adresse privée. **Tester la connexion** passe aussi par le tunnel.
+
+Fonctionnement :
+
+- dblumi lance le client OpenSSH du système (`ssh -N -L …`) et redirige un port local libre vers la base ; le tunnel vit aussi longtemps que le pool de connexions et se ferme avec lui. L'image Docker inclut `openssh-client` ; ailleurs, installez OpenSSH (intégré à Windows 10+) ou indiquez-le avec `DBLUMI_SSH_BIN`.
+- La clé du serveur SSH est acceptée à la première connexion et mémorisée dans `ssh/known_hosts` à côté du catalogue (`/data/ssh/known_hosts` avec Docker). Si elle change ensuite, la connexion est refusée : supprimez sa ligne de ce fichier après avoir vérifié la nouvelle clé.
+- Le mot de passe SSH, la clé privée et sa phrase de passe sont chiffrés comme le mot de passe de la base et ne sont jamais renvoyés au navigateur ; laissez un champ vide en modification pour garder la valeur enregistrée. Une clé privée est écrite dans un fichier lisible par le seul utilisateur de dblumi le temps que ssh démarre, puis supprimée.
+- Les erreurs SSH sont affichées telles que ssh les donne, par exemple `Tunnel SSH : Permission denied (password)`.
+
+Indisponible pour SQLite (un fichier local), Snowflake (un service cloud) et les chaînes de connexion MongoDB (URI `mongodb://` / `mongodb+srv://` : utilisez plutôt les champs hôte et port). Pour SQL Server, une instance nommée (`serveur-bd\SQLEXPRESS`) ne peut pas être résolue à travers un tunnel : indiquez explicitement le port de l'instance. MongoDB ou Redis en TLS peuvent refuser le certificat, le pilote se connectant à `127.0.0.1`.
+
 ## Visibilite de la connexion
 
-Par defaut, une connexion est **privee** — vous seul pouvez la voir. Vous pouvez la partager avec des utilisateurs ou groupes specifiques depuis les parametres de la connexion.
+Par defaut, une connexion est **privee** — vous seul pouvez la voir. Vous pouvez la partager avec des utilisateurs ou groupes specifiques depuis les parametres de la connexion ; ce qu’un groupe peut y faire s’affine dans [Droits](/dblumi/fr/features/permissions/).
 
 ![Explorateur de tables montrant le contenu de la base avec le schema en sidebar](/dblumi/images/feature-connection.png)
 

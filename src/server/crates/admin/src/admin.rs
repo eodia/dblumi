@@ -9,8 +9,9 @@ use axum::{
     Json, Router,
 };
 use dblumi_base::{
-    auth::AdminUser,
+    auth::UserManager,
     db::{Conn, SqlResult, Statement, Value as SqlValue},
+    decide,
     error::ApiResult,
     params, time,
     validate::JsonBody,
@@ -39,15 +40,14 @@ fn error(status: StatusCode, message: &str) -> Response {
 const USER_NOT_FOUND: &str = "Utilisateur introuvable.";
 const GROUP_NOT_FOUND: &str = "Groupe introuvable.";
 
-const USER_COLUMNS: &str =
-    r#""id", "email", "name", "role", "avatar_url", "language", "created_at", "updated_at""#;
+const USER_COLUMNS: &str = r#""id", "email", "name", (select count(*) from "user_groups" where "user_groups"."user_id" = "users"."id" and "user_groups"."group_id" = 'grp-admin'), "avatar_url", "language", "created_at", "updated_at""#;
 
 fn read_user(s: &Statement) -> SqlResult<Value> {
     Ok(json!({
         "id": s.read::<String, _>(0)?,
         "email": s.read::<String, _>(1)?,
         "name": s.read::<String, _>(2)?,
-        "role": s.read::<String, _>(3)?,
+        "isAdmin": s.read::<i64, _>(3)? > 0,
         "avatarUrl": s.read::<Option<String>, _>(4)?,
         "language": s.read::<Option<String>, _>(5)?,
         "createdAt": s.read::<String, _>(6)?,
@@ -55,7 +55,7 @@ fn read_user(s: &Statement) -> SqlResult<Value> {
     }))
 }
 
-const GROUP_COLUMNS: &str = r#""id", "name", "description", "color", "created_at", "updated_at""#;
+const GROUP_COLUMNS: &str = r#""id", "name", "description", "color", "created_at", "updated_at", "kind""#;
 
 fn read_group(s: &Statement) -> SqlResult<Value> {
     Ok(json!({
@@ -65,8 +65,32 @@ fn read_group(s: &Statement) -> SqlResult<Value> {
         "color": s.read::<Option<String>, _>(3)?,
         "createdAt": s.read::<String, _>(4)?,
         "updatedAt": s.read::<String, _>(5)?,
+        "kind": s.read::<String, _>(6)?,
     }))
 }
+
+fn group_kind(c: &Conn, id: &str) -> SqlResult<Option<String>> {
+    c.query_opt(r#"select "kind" from "groups" where "id" = ?"#, params![id], |s| s.read::<String, _>(0))
+}
+
+fn admin_count(c: &Conn) -> SqlResult<i64> {
+    Ok(c.query_opt(r#"select count(*) from "user_groups" where "group_id" = ?"#, params![decide::ADMIN_GROUP], |s| s.read::<i64, _>(0))?
+        .unwrap_or(0))
+}
+
+fn is_member(c: &Conn, group_id: &str, user_id: &str) -> SqlResult<bool> {
+    Ok(c.query_opt(
+        r#"select 1 from "user_groups" where "group_id" = ? and "user_id" = ?"#,
+        params![group_id, user_id],
+        |_| Ok(()),
+    )?
+    .is_some())
+}
+
+const ADMINS_ONLY: &str = "Seul un administrateur peut changer les membres du groupe Administrateurs.";
+const LAST_ADMIN: &str = "Il doit rester au moins un administrateur.";
+const SYSTEM_GROUP: &str = "Groupe système : impossible de le supprimer.";
+const ALL_MEMBERS: &str = "Le groupe Tous contient chaque utilisateur : ses membres ne se modifient pas.";
 
 fn exists(c: &Conn, table: &str, id: &str) -> SqlResult<bool> {
     Ok(c.query_opt(&format!(r#"select "id" from "{table}" where "{table}"."id" = ?"#), params![id], |_| Ok(()))?
@@ -92,7 +116,7 @@ fn update(c: &Conn, table: &str, id: &str, fields: &[(&str, Option<String>)]) ->
 
 // ── GET /admin/users ─────────────────────────────
 
-async fn list_users(_: AdminUser, State(state): State<AppState>) -> ApiResult<Response> {
+async fn list_users(_: UserManager, State(state): State<AppState>) -> ApiResult<Response> {
     let users = state
         .db
         .call(|c| c.query_all(&format!(r#"select {USER_COLUMNS} from "users" order by "users"."created_at""#), &[], read_user))
@@ -103,14 +127,13 @@ async fn list_users(_: AdminUser, State(state): State<AppState>) -> ApiResult<Re
 // ── PATCH /admin/users/:id ───────────────────────
 
 async fn update_user(
-    _: AdminUser,
+    _: UserManager,
     State(state): State<AppState>,
     Path(id): Path<String>,
     JsonBody(body): JsonBody,
 ) -> ApiResult<Response> {
     let mut schema = Schema::new(&body);
     let name = schema.string("name", true, Some(1), Some(100));
-    let role = schema.one_of("role", &["admin", "editor", "viewer"], true);
     let email = schema.email("email", true);
     schema.finish()?;
 
@@ -120,7 +143,7 @@ async fn update_user(
             if !exists(c, "users", &id)? {
                 return Ok(None);
             }
-            update(c, "users", &id, &[("name", name), ("role", role), ("email", email)])?;
+            update(c, "users", &id, &[("name", name), ("email", email)])?;
             c.query_opt(&format!(r#"select {USER_COLUMNS} from "users" where "users"."id" = ?"#), params![id], read_user)
         })
         .await?;
@@ -132,36 +155,45 @@ async fn update_user(
 
 // ── DELETE /admin/users/:id ──────────────────────
 
-async fn delete_user(AdminUser(me): AdminUser, State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn delete_user(UserManager(me): UserManager, State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     if id == me.id {
         return Ok(error(StatusCode::BAD_REQUEST, "Vous ne pouvez pas supprimer votre propre compte."));
     }
+    let me_admin = me.is_admin();
     let deleted = state
         .db
         .call(move |c| {
             if !exists(c, "users", &id)? {
-                return Ok(false);
+                return Ok(Some(false));
+            }
+            if is_member(c, decide::ADMIN_GROUP, &id)? && (!me_admin || admin_count(c)? <= 1) {
+                return Ok(None);
             }
             // Memberships, connections, saved queries… go with the foreign keys' cascades.
             c.execute(r#"delete from "users" where "users"."id" = ?"#, params![id])?;
-            Ok(true)
+            Ok(Some(true))
         })
         .await?;
-    Ok(if deleted { StatusCode::NO_CONTENT.into_response() } else { error(StatusCode::NOT_FOUND, USER_NOT_FOUND) })
+    Ok(match deleted {
+        Some(true) => StatusCode::NO_CONTENT.into_response(),
+        Some(false) => error(StatusCode::NOT_FOUND, USER_NOT_FOUND),
+        None if me_admin => error(StatusCode::BAD_REQUEST, LAST_ADMIN),
+        None => error(StatusCode::FORBIDDEN, "Seul un administrateur peut supprimer un administrateur."),
+    })
 }
 
 // ── GET /admin/groups ────────────────────────────
 
-async fn list_groups(_: AdminUser, State(state): State<AppState>) -> ApiResult<Response> {
+async fn list_groups(_: UserManager, State(state): State<AppState>) -> ApiResult<Response> {
     let groups = state
         .db
         .call(|c| {
             c.query_all(
-                r#"select "groups"."id", "groups"."name", "groups"."description", "groups"."color", "groups"."created_at", "groups"."updated_at", count("user_groups"."user_id") from "groups" left join "user_groups" on "groups"."id" = "user_groups"."group_id" group by "groups"."id" order by "groups"."created_at""#,
+                r#"select "groups"."id", "groups"."name", "groups"."description", "groups"."color", "groups"."created_at", "groups"."updated_at", "groups"."kind", case when "groups"."kind" = 'all' then (select count(*) from "users") else (select count(*) from "user_groups" where "user_groups"."group_id" = "groups"."id") end from "groups" order by case "groups"."kind" when 'admin' then 0 when 'all' then 1 else 2 end, "groups"."created_at""#,
                 &[],
                 |s| {
                     let mut group = read_group(s)?;
-                    group["memberCount"] = json!(s.read::<i64, _>(6)?);
+                    group["memberCount"] = json!(s.read::<i64, _>(7)?);
                     Ok(group)
                 },
             )
@@ -172,7 +204,7 @@ async fn list_groups(_: AdminUser, State(state): State<AppState>) -> ApiResult<R
 
 // ── POST /admin/groups ───────────────────────────
 
-async fn create_group(_: AdminUser, State(state): State<AppState>, JsonBody(body): JsonBody) -> ApiResult<Response> {
+async fn create_group(_: UserManager, State(state): State<AppState>, JsonBody(body): JsonBody) -> ApiResult<Response> {
     let mut schema = Schema::new(&body);
     let name = schema.string("name", false, Some(1), Some(100));
     let description = schema.string("description", true, None, Some(500));
@@ -198,7 +230,7 @@ async fn create_group(_: AdminUser, State(state): State<AppState>, JsonBody(body
 // ── PATCH /admin/groups/:id ──────────────────────
 
 async fn update_group(
-    _: AdminUser,
+    _: UserManager,
     State(state): State<AppState>,
     Path(id): Path<String>,
     JsonBody(body): JsonBody,
@@ -227,41 +259,50 @@ async fn update_group(
 
 // ── DELETE /admin/groups/:id ─────────────────────
 
-async fn delete_group(_: AdminUser, State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn delete_group(_: UserManager, State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     let deleted = state
         .db
         .call(move |c| {
-            if !exists(c, "groups", &id)? {
-                return Ok(false);
+            match group_kind(c, &id)?.as_deref() {
+                None => return Ok(Some(false)),
+                Some("custom") => {}
+                Some(_) => return Ok(None),
             }
             c.execute(r#"delete from "groups" where "groups"."id" = ?"#, params![id])?;
-            Ok(true)
+            Ok(Some(true))
         })
         .await?;
-    Ok(if deleted { StatusCode::NO_CONTENT.into_response() } else { error(StatusCode::NOT_FOUND, GROUP_NOT_FOUND) })
+    Ok(match deleted {
+        Some(true) => StatusCode::NO_CONTENT.into_response(),
+        Some(false) => error(StatusCode::NOT_FOUND, GROUP_NOT_FOUND),
+        None => error(StatusCode::BAD_REQUEST, SYSTEM_GROUP),
+    })
 }
 
 // ── GET /admin/groups/:id/members ────────────────
 
-async fn group_members(_: AdminUser, State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
+async fn group_members(_: UserManager, State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Response> {
     let members = state
         .db
         .call(move |c| {
-            if !exists(c, "groups", &id)? {
+            let Some(kind) = group_kind(c, &id)? else {
                 return Ok(None);
+            };
+            let read = |s: &Statement| {
+                Ok(json!({
+                    "id": s.read::<String, _>(0)?,
+                    "email": s.read::<String, _>(1)?,
+                    "name": s.read::<String, _>(2)?,
+                    "avatarUrl": s.read::<Option<String>, _>(3)?,
+                }))
+            };
+            if kind == "all" {
+                return c.query_all(r#"select "id", "email", "name", "avatar_url" from "users" order by "name""#, &[], read).map(Some);
             }
             c.query_all(
-                r#"select "users"."id", "users"."email", "users"."name", "users"."role", "users"."avatar_url" from "user_groups" inner join "users" on "user_groups"."user_id" = "users"."id" where "user_groups"."group_id" = ? order by "users"."name""#,
+                r#"select "users"."id", "users"."email", "users"."name", "users"."avatar_url" from "user_groups" inner join "users" on "user_groups"."user_id" = "users"."id" where "user_groups"."group_id" = ? order by "users"."name""#,
                 params![id],
-                |s| {
-                    Ok(json!({
-                        "id": s.read::<String, _>(0)?,
-                        "email": s.read::<String, _>(1)?,
-                        "name": s.read::<String, _>(2)?,
-                        "role": s.read::<String, _>(3)?,
-                        "avatarUrl": s.read::<Option<String>, _>(4)?,
-                    }))
-                },
+                read,
             )
             .map(Some)
         })
@@ -275,7 +316,7 @@ async fn group_members(_: AdminUser, State(state): State<AppState>, Path(id): Pa
 // ── POST /admin/groups/:id/members ───────────────
 
 async fn add_members(
-    _: AdminUser,
+    UserManager(me): UserManager,
     State(state): State<AppState>,
     Path(id): Path<String>,
     JsonBody(body): JsonBody,
@@ -288,8 +329,11 @@ async fn add_members(
     let found = state
         .db
         .call(move |c| {
-            if !exists(c, "groups", &id)? {
-                return Ok(false);
+            match group_kind(c, &id)?.as_deref() {
+                None => return Ok(Err(error(StatusCode::NOT_FOUND, GROUP_NOT_FOUND))),
+                Some("all") => return Ok(Err(error(StatusCode::BAD_REQUEST, ALL_MEMBERS))),
+                Some("admin") if !me.is_admin() => return Ok(Err(error(StatusCode::FORBIDDEN, ADMINS_ONLY))),
+                _ => {}
             }
             // Unknown users are skipped, existing memberships kept.
             for user_id in &user_ids {
@@ -308,58 +352,63 @@ async fn add_members(
                     )?;
                 }
             }
-            Ok(true)
+            Ok(Ok(()))
         })
         .await?;
-    Ok(if found {
-        (StatusCode::CREATED, Json(json!({ "success": true }))).into_response()
-    } else {
-        error(StatusCode::NOT_FOUND, GROUP_NOT_FOUND)
+    Ok(match found {
+        Ok(()) => (StatusCode::CREATED, Json(json!({ "success": true }))).into_response(),
+        Err(res) => res,
     })
 }
 
 // ── DELETE /admin/groups/:id/members/:userId ─────
 
 async fn remove_member(
-    _: AdminUser,
+    UserManager(me): UserManager,
     State(state): State<AppState>,
     Path((id, user_id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let removed = state
         .db
         .call(move |c| {
-            let member = c.query_opt(
-                r#"select "user_id", "group_id" from "user_groups" where ("user_groups"."group_id" = ? and "user_groups"."user_id" = ?)"#,
-                params![id.as_str(), user_id.as_str()],
-                |_| Ok(()),
-            )?;
-            if member.is_none() {
-                return Ok(false);
+            match group_kind(c, &id)?.as_deref() {
+                Some("all") => return Ok(Err(error(StatusCode::BAD_REQUEST, ALL_MEMBERS))),
+                Some("admin") if !me.is_admin() => return Ok(Err(error(StatusCode::FORBIDDEN, ADMINS_ONLY))),
+                _ => {}
+            }
+            if !is_member(c, &id, &user_id)? {
+                return Ok(Err(error(StatusCode::NOT_FOUND, "Membre introuvable dans ce groupe.")));
+            }
+            if id == decide::ADMIN_GROUP && admin_count(c)? <= 1 {
+                return Ok(Err(error(StatusCode::BAD_REQUEST, LAST_ADMIN)));
             }
             c.execute(
                 r#"delete from "user_groups" where ("user_groups"."group_id" = ? and "user_groups"."user_id" = ?)"#,
                 params![id.as_str(), user_id.as_str()],
             )?;
-            Ok(true)
+            Ok(Ok(()))
         })
         .await?;
-    Ok(if removed {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        error(StatusCode::NOT_FOUND, "Membre introuvable dans ce groupe.")
+    Ok(match removed {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(res) => res,
     })
 }
 
 // ── GET /admin/users/:id/groups ──────────────────
 
-async fn user_groups(_: AdminUser, State(state): State<AppState>, Path(user_id): Path<String>) -> ApiResult<Response> {
+async fn user_groups(_: UserManager, State(state): State<AppState>, Path(user_id): Path<String>) -> ApiResult<Response> {
     let groups = state
         .db
         .call(move |c| {
             c.query_all(
-                r#"select "groups"."id", "groups"."name", "groups"."color" from "user_groups" inner join "groups" on "user_groups"."group_id" = "groups"."id" where "user_groups"."user_id" = ?"#,
+                r#"select "groups"."id", "groups"."name", "groups"."color", "groups"."kind" from "user_groups" inner join "groups" on "user_groups"."group_id" = "groups"."id" where "user_groups"."user_id" = ?"#,
                 params![user_id],
-                crate::read_group_ref,
+                |s| {
+                    let mut g = crate::read_group_ref(s)?;
+                    g["kind"] = json!(s.read::<String, _>(3)?);
+                    Ok(g)
+                },
             )
         })
         .await?;
@@ -369,7 +418,7 @@ async fn user_groups(_: AdminUser, State(state): State<AppState>, Path(user_id):
 // ── PUT /admin/users/:id/groups ──────────────────
 
 async fn set_user_groups(
-    _: AdminUser,
+    UserManager(me): UserManager,
     State(state): State<AppState>,
     Path(user_id): Path<String>,
     JsonBody(body): JsonBody,
@@ -379,12 +428,23 @@ async fn set_user_groups(
     schema.finish()?;
     let group_ids = group_ids.unwrap_or_default();
 
-    let ids = group_ids.clone();
-    // Statement after statement, without a transaction, as Node does: an
-    // unknown user or group fails on its foreign key after the delete.
-    state
+    // "all" is implicit and never stored.
+    let ids: Vec<String> = group_ids.iter().filter(|g| g.as_str() != decide::ALL_GROUP).cloned().collect();
+    let outcome = state
         .db
         .call(move |c| {
+            let was_admin = is_member(c, decide::ADMIN_GROUP, &user_id)?;
+            let will_be_admin = ids.iter().any(|g| g == decide::ADMIN_GROUP);
+            if was_admin != will_be_admin {
+                if !me.is_admin() {
+                    return Ok(Err(error(StatusCode::FORBIDDEN, ADMINS_ONLY)));
+                }
+                if was_admin && admin_count(c)? <= 1 {
+                    return Ok(Err(error(StatusCode::BAD_REQUEST, LAST_ADMIN)));
+                }
+            }
+            // Statement after statement, without a transaction, as Node does: an
+            // unknown user or group fails on its foreign key after the delete.
             c.execute(r#"delete from "user_groups" where "user_groups"."user_id" = ?"#, params![user_id.as_str()])?;
             for group_id in &ids {
                 c.execute(
@@ -392,8 +452,11 @@ async fn set_user_groups(
                     params![user_id.as_str(), group_id.as_str()],
                 )?;
             }
-            Ok(())
+            Ok(Ok(()))
         })
         .await?;
+    if let Err(res) = outcome {
+        return Ok(res);
+    }
     Ok(Json(json!({ "groupIds": group_ids })).into_response())
 }

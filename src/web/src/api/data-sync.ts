@@ -15,6 +15,9 @@ export type TableMapping = { source: string; target: string }
 export type SyncOptions = {
   includeConstraints: boolean
   includeData: boolean
+  /** The database of each side; none: the connection's own. */
+  sourceDatabase?: string | undefined
+  targetDatabase?: string | undefined
 }
 
 export async function executeSync(

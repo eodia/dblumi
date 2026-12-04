@@ -30,6 +30,7 @@ mod conn;
 mod introspect;
 mod pool;
 mod stream;
+mod structure;
 pub mod value;
 
 use std::any::Any;
@@ -163,6 +164,15 @@ impl DriverPool for MssqlPool {
         introspect::routine(&self.pool, name).await
     }
 
+    async fn table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        _target: Option<&str>,
+    ) -> DriverResult<dblumi_driver::structure::TableStructure> {
+        structure::table_structure(&self.pool, schema, table).await
+    }
+
     async fn list_databases(&self, _target: Option<&str>) -> DriverResult<Vec<String>> {
         introspect::list_databases(&self.pool).await
     }
@@ -170,6 +180,23 @@ impl DriverPool for MssqlPool {
     async fn create_database(&self, name: &str) -> DriverResult<()> {
         let sql = format!("CREATE DATABASE {}", quote_ident(KIND, name));
         introspect::all(&self.pool, &sql, &[]).await.map(|_| ())
+    }
+
+    /// Open sessions block the drop: single-user mode rolls them back first.
+    async fn drop_database(&self, name: &str) -> DriverResult<()> {
+        let db = quote_ident(KIND, name);
+        let _ = introspect::all(&self.pool, &format!("ALTER DATABASE {db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE"), &[]).await;
+        introspect::all(&self.pool, &format!("DROP DATABASE {db}"), &[]).await.map(|_| ())
+    }
+
+    /// Single-user mode for the rename, multi-user again afterwards (under its new name).
+    async fn rename_database(&self, from: &str, to: &str) -> DriverResult<()> {
+        let (old, new) = (quote_ident(KIND, from), quote_ident(KIND, to));
+        let _ = introspect::all(&self.pool, &format!("ALTER DATABASE {old} SET SINGLE_USER WITH ROLLBACK IMMEDIATE"), &[]).await;
+        let renamed = introspect::all(&self.pool, &format!("ALTER DATABASE {old} MODIFY NAME = {new}"), &[]).await;
+        let back = if renamed.is_ok() { &new } else { &old };
+        let _ = introspect::all(&self.pool, &format!("ALTER DATABASE {back} SET MULTI_USER"), &[]).await;
+        renamed.map(|_| ())
     }
 
     async fn stats(&self, _target: Option<&str>) -> DriverResult<Value> {

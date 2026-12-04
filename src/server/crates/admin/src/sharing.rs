@@ -2,7 +2,7 @@
 //! authenticated user.
 
 use axum::{extract::State, routing::get, Json, Router};
-use dblumi_base::{auth::AuthUser, error::ApiResult, params, AppState};
+use dblumi_base::{auth::AuthUser, decide, error::ApiResult, params, AppState};
 use serde_json::{json, Value};
 
 pub fn routes() -> Router<AppState> {
@@ -16,13 +16,12 @@ async fn groups(user: AuthUser, State(state): State<AppState>) -> ApiResult<Json
     let groups = state
         .db
         .call(move |c| {
-            if user.is_admin() {
-                // Admins see all groups
-                c.query_all(r#"select "id", "name", "color" from "groups""#, &[], crate::read_group_ref)
+            if user.is_admin() || user.has(decide::MANAGE_CONNECTIONS) {
+                c.query_all(r#"select "id", "name", "color" from "groups" where "kind" <> 'admin' order by "name""#, &[], crate::read_group_ref)
             } else {
-                // Non-admins see groups they belong to
+                // Their own groups, and "all" that everybody is in.
                 c.query_all(
-                    r#"select "groups"."id", "groups"."name", "groups"."color" from "user_groups" inner join "groups" on "user_groups"."group_id" = "groups"."id" where "user_groups"."user_id" = ?"#,
+                    r#"select "id", "name", "color" from "groups" where "kind" = 'all' or "id" in (select "group_id" from "user_groups" where "user_id" = ?) order by "name""#,
                     params![user.id],
                     crate::read_group_ref,
                 )

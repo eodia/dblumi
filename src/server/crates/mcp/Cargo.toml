@@ -1,0 +1,24 @@
+[package]
+name = "dblumi-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dblumi_mcp"
+
+[dependencies]
+dblumi_base = { workspace = true }
+dblumi_engine = { workspace = true }
+dblumi_saved = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
+http-body-util = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+sqlite = { workspace = true }

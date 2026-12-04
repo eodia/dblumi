@@ -48,11 +48,12 @@ impl Ctx {
                 c.execute(
                     "INSERT INTO users (id, email, name, role) VALUES (?, ?, ?, ?)",
                     params![uid.as_str(), mail.as_str(), "User", "editor"],
-                )
+                )?;
+                dblumi_base::decide::grant_legacy_role(c, &uid, "editor")
             })
             .await
             .unwrap();
-        jwt::sign(&self.state.config.jwt_secret, &id, email, "editor", Utc::now())
+        jwt::sign(&self.state.config.jwt_secret, &id, email, Utc::now())
     }
 
     async fn call(&self, method: Method, uri: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, String, String) {

@@ -1,0 +1,213 @@
+---
+title: MCP Server
+description: Connect Claude, GitHub Copilot, Cursor or any MCP client to dblumi with an integration token — configuration, the seven read-only tools, permissions, security and troubleshooting.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+dblumi includes an **MCP server** (Model Context Protocol). An AI assistant — Claude Desktop, Claude Code, GitHub Copilot in VS Code, Cursor… — can list your connections, browse their tables and saved queries, and run **read-only** queries, as you and with **your permissions**.
+
+The server is part of the dblumi server, on the `/mcp` path: there is nothing else to install, run or configure on the server side. It serves several people at once, each with their own token.
+
+## Creating a token
+
+Open **user menu › API and MCP** and create an integration token with the **MCP** surface checked (see [integration tokens](/dblumi/features/rest-api/#integration-tokens)). It starts with `dbl_` and is **shown only once**: copy it right away. A token limited to the REST API is refused by the MCP server, and vice versa.
+
+After creation, dblumi shows ready-to-paste configurations for the clients below, with your server's address and the token filled in.
+
+## Configuring a client
+
+The server speaks **Streamable HTTP** (JSON-RPC 2.0, plain JSON answers, no session) on `POST https://your-dblumi/mcp`. Every request carries the header `Authorization: Bearer dbl_…`.
+
+<Tabs syncKey="mcp-client">
+<TabItem label="Claude Code">
+
+```bash
+claude mcp add --transport http dblumi https://your-dblumi/mcp \
+  --header "Authorization: Bearer dbl_…"
+```
+
+Add `--scope user` to make it available in every project, or `--scope project` to share it through `.mcp.json` (then keep the token out of the file, see [Security](#security)). Check with `claude mcp list`.
+
+</TabItem>
+<TabItem label="Claude Desktop">
+
+In **Settings › Developer › Edit Config** (`claude_desktop_config.json`), through the `mcp-remote` bridge (requires Node.js):
+
+```json
+{
+  "mcpServers": {
+    "dblumi": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "https://your-dblumi/mcp", "--header", "Authorization:${DBLUMI_AUTH}"],
+      "env": { "DBLUMI_AUTH": "Bearer dbl_…" }
+    }
+  }
+}
+```
+
+The token sits in `env` rather than in `args`, because some systems split arguments on spaces. Restart Claude Desktop afterwards.
+
+</TabItem>
+<TabItem label="VS Code / GitHub Copilot">
+
+In `.vscode/mcp.json` (or **MCP: Add Server…** in the command palette), then use Copilot Chat in **agent** mode:
+
+```json
+{
+  "servers": {
+    "dblumi": {
+      "type": "http",
+      "url": "https://your-dblumi/mcp",
+      "headers": { "Authorization": "Bearer dbl_…" }
+    }
+  }
+}
+```
+
+To keep the token out of a committed file, let VS Code prompt for it:
+
+```json
+{
+  "inputs": [
+    { "type": "promptString", "id": "dblumi-token", "description": "dblumi integration token", "password": true }
+  ],
+  "servers": {
+    "dblumi": {
+      "type": "http",
+      "url": "https://your-dblumi/mcp",
+      "headers": { "Authorization": "Bearer ${input:dblumi-token}" }
+    }
+  }
+}
+```
+
+</TabItem>
+<TabItem label="Cursor">
+
+In `~/.cursor/mcp.json` (every project) or `.cursor/mcp.json` (one project):
+
+```json
+{
+  "mcpServers": {
+    "dblumi": {
+      "type": "http",
+      "url": "https://your-dblumi/mcp",
+      "headers": { "Authorization": "Bearer dbl_…" }
+    }
+  }
+}
+```
+
+The same block suits other clients that accept an HTTP configuration (Windsurf…).
+
+</TabItem>
+</Tabs>
+
+Then ask in plain words, for example:
+
+```text
+Which tables of the "Sales" connection hold customer orders? Show me the 10 largest orders of last month.
+```
+
+The assistant starts with `list_connections`, then `list_tables` / `describe_table`, and writes its query for `run_query`.
+
+## Tools
+
+All tools are annotated **read-only** (`readOnlyHint`). Results come back as text: JSON for lists and descriptions, a Markdown table for query results.
+
+| Tool | Parameters | Returns |
+|---|---|---|
+| `list_connections` | — | the connections you may use: `id`, `name`, `driver`, `database`, `environment`, `readOnly` |
+| `list_databases` | `connectionId` | the databases of the connection's server (empty for SQLite) |
+| `list_tables` | `connectionId`, `database`? | the tables and views of a database: `name`, `type`, `schema`, `comment` |
+| `describe_table` | `connectionId`, `table`, `database`?, `schema`? | the columns (type, nullable, primary key), indexes and foreign keys of a table or view |
+| `run_query` | `connectionId`, `sql`, `database`?, `limit`? | runs one read-only statement; the rows as a Markdown table |
+| `list_saved_queries` | `connectionId`? | your saved queries, own and shared: `id`, `name`, `description`, `connectionId`, `database`, `folder`, `sql` |
+| `run_saved_query` | `id`, `limit`? | runs a saved query on its connection, with the same read-only rule |
+
+`?` marks optional parameters. `database` targets another database of the same server (the connection's own by default). `table` accepts `schema.table`; its lookup is case-insensitive when there is no exact match. `limit` is the number of rows returned: 100 by default, 1,000 at most; when the result hits it, the answer says so. Cells longer than 200 characters are cut (`…`). HTTP connections (API collections) are not offered.
+
+Calling a tool, as the client sends it:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "tools/call",
+  "params": {
+    "name": "run_query",
+    "arguments": {
+      "connectionId": "6f1c…",
+      "sql": "SELECT status, count(*) AS orders FROM orders GROUP BY status",
+      "limit": 20
+    }
+  }
+}
+```
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "content": [{ "type": "text", "text": "| status | orders |\n| --- | --- |\n| paid | 1204 |\n| refunded | 37 |\n\n2 row(s)." }],
+    "isError": false
+  }
+}
+```
+
+## Testing the server by hand
+
+The server answers the JSON-RPC methods `initialize`, `ping`, `tools/list` and `tools/call` (and empty `resources/list` and `prompts/list`). It supports the protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05`. To check a token without a client:
+
+```bash
+curl https://your-dblumi/mcp \
+  -H "Authorization: Bearer $DBLUMI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}'
+
+curl https://your-dblumi/mcp \
+  -H "Authorization: Bearer $DBLUMI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_connections", "arguments": {}}}'
+```
+
+The [MCP Inspector](https://github.com/modelcontextprotocol/inspector) (`npx @modelcontextprotocol/inspector`) works too: transport **Streamable HTTP**, URL `https://your-dblumi/mcp`, header `Authorization: Bearer dbl_…`.
+
+## Permissions and guardrails
+
+- **Your rights, nothing more**: connections, databases and tables are filtered exactly as in the interface (see [Permissions](/dblumi/features/permissions/)); column masking and row filters apply. A read-only connection stays read-only.
+- **Read-only**: `run_query` and `run_saved_query` only run statements the [guardrails](/dblumi/features/sql-editor/#safety-guardrails) consider harmless (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`…). Writes (`INSERT`, `UPDATE`, `DELETE`), DDL, unrecognised statements and anything that would ask for a confirmation in the editor are refused — run them from dblumi. There is no way to force them through MCP.
+- **Traced**: statements run through MCP appear in your query history, with the source `mcp`.
+- **Revocable**: revoking the token, or its expiry, cuts off the assistant at its next call.
+
+The MCP server only accepts integration tokens: a browser session cookie or a session JWT is refused.
+
+## Security
+
+:::caution[The assistant reads what you can read]
+Query results are sent to the AI provider behind your client. Before connecting an assistant to production data, check that this is allowed for the data concerned — or give the assistant a dedicated account with access to non-sensitive connections only.
+:::
+
+- **One token per client and machine**, named after it ("Claude Code — laptop"): the list shows when each was last used, and revoking one does not cut off the others.
+- **Choose an expiry** (30 or 90 days) and the **MCP surface only**: a leaked MCP token cannot call the REST API.
+- **Never commit a token**: use `env` (Claude Desktop), `inputs` (VS Code) or a user-level configuration rather than a project file.
+- **Always use HTTPS** in front of dblumi: the token travels in a header on each call.
+- **Revoke at once** a token you suspect has leaked, from **user menu › API and MCP**.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `401` — `An integration token is required: Authorization: Bearer dbl_…` | no `Authorization` header, or a value that is not a `dbl_…` token (a session JWT, a typo, a missing `Bearer `). Check the header in the client configuration |
+| `401` — `Invalid, expired or revoked integration token` | the token was revoked or has expired, or its user was deleted: create a new one |
+| `403` — `Ce jeton d’intégration n’est pas autorisé sur cette surface.` | the token was created for the REST API only: create one with the **MCP** surface |
+| `405 Method Not Allowed` | the client sends `GET` (SSE stream): the server only accepts `POST`. Choose the **Streamable HTTP** / `http` transport, not `sse` |
+| A tool answers `Connection not found or not allowed: …` | unknown id, or a connection you cannot use: call `list_connections` again |
+| `Refused: the MCP server only runs read-only statements…` | the statement writes or needs a confirmation: run it from the dblumi editor |
+| `Missing argument: …`, `limit must be an integer between 1 and 1000` | a required parameter is missing or invalid; the assistant usually fixes it on its own |
+| `Table not found: …`, `Saved query not found: …` | check the name with `list_tables` or `list_saved_queries` |
+| No tools in the client | restart the client after editing its configuration, and test the token with `curl` (above) |
+
+Tool errors come back as a normal result with `isError: true`, so the assistant can read them and try again; protocol errors (unknown method or tool, invalid JSON) come back as JSON-RPC errors.

@@ -219,6 +219,7 @@ fn build_schema(
                 columns: vec![],
                 indexes: vec![],
                 foreign_keys: vec![],
+                schema: Some(text(c, "schema_name")),
             });
             tables.len() - 1
         });

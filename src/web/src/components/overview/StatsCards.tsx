@@ -1,6 +1,7 @@
+import { useEditorStore } from '@/stores/editor.store'
 // src/web/src/components/overview/StatsCards.tsx
 import { useQuery } from '@tanstack/react-query'
-import { connectionsApi, type SchemaTable } from '@/api/connections'
+import { connectionsApi, type SchemaTable, schemaQuery, isViewType } from '@/api/connections'
 import { useI18n } from '@/i18n'
 import { Table2, Eye, Zap, HardDrive, Globe, Type } from 'lucide-react'
 
@@ -9,22 +10,23 @@ type Props = { connectionId: string }
 export function StatsCards({ connectionId }: Props) {
   const { t } = useI18n()
 
+  const activeDatabase = useEditorStore((s) => s.activeDatabase)
+
   const { data: schema } = useQuery({
-    queryKey: ['schema', connectionId],
-    queryFn: () => connectionsApi.schema(connectionId),
+    ...schemaQuery(connectionId, activeDatabase),
     staleTime: 5 * 60_000,
     retry: 1,
   })
 
   const { data: stats } = useQuery({
-    queryKey: ['dbstats', connectionId],
-    queryFn: () => connectionsApi.stats(connectionId),
+    queryKey: ['dbstats', connectionId, activeDatabase ?? ''],
+    queryFn: () => connectionsApi.stats(connectionId, activeDatabase),
     staleTime: 5 * 60_000,
     retry: 1,
   })
 
-  const tableCount = schema?.tables.filter((t: SchemaTable) => t.type !== 'view').length ?? '—'
-  const viewCount = schema?.tables.filter((t: SchemaTable) => t.type === 'view').length ?? '—'
+  const tableCount = schema?.tables.filter((t: SchemaTable) => !isViewType(t.type)).length ?? '—'
+  const viewCount = schema?.tables.filter((t: SchemaTable) => isViewType(t.type)).length ?? '—'
   const funcCount = schema?.functions?.length ?? '—'
   const dbSize = stats?.sizePretty ?? '—'
 

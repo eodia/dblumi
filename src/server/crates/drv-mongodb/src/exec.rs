@@ -1587,6 +1587,7 @@ pub async fn mongo_schema(client: &Client, database: &str) -> DriverResult<DbSch
                     })
                     .collect(),
                 foreign_keys: vec![],
+                schema: None,
                 name,
             }
         })

@@ -8,6 +8,7 @@ export type ImportColumn = {
 
 export type ImportRequest = {
   connectionId: string
+  database?: string | undefined
   tableName: string
   createTable: boolean
   ifExists: 'error' | 'append' | 'replace'

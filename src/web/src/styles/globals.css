@@ -211,3 +211,33 @@
     text-shadow: 0 0 20px var(--color-dblumi-glow);
   }
 }
+
+/* While the sidebar is dragged: no width animation, no text selection. */
+.sidebar-resizing,
+.sidebar-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+.sidebar-resizing [data-slot="sidebar-gap"],
+.sidebar-resizing [data-slot="sidebar-container"] {
+  transition: none !important;
+}
+
+/* A query running: indeterminate bar and shimmering ghost cells. */
+@keyframes dbl-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(400%); }
+}
+.run-progress {
+  animation: dbl-indeterminate 1.4s cubic-bezier(0.65, 0, 0.35, 1) infinite;
+}
+@keyframes dbl-shimmer {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 0.8; }
+}
+.run-ghost {
+  animation: dbl-shimmer 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .run-progress, .run-ghost { animation: none; }
+}

@@ -49,11 +49,16 @@ export function quoteIdent(driver: DbDriver | undefined, name: string): string {
 
 /**
  * Table reference. Trino, SQL Server and Snowflake list tables outside the
- * default schema as `schema.table`: quote each part.
+ * default schema as `schema.table`: quote each part. PostgreSQL does too
+ * outside `public`, the table keeping any further dot.
  */
 export function tableRef(driver: DbDriver | undefined, table: string): string {
   if ((driver === 'trino' || driver === 'mssql' || driver === 'snowflake') && table.includes('.')) {
     return table.split('.').map((p) => quoteIdent(driver, p)).join('.')
+  }
+  if (driver === 'postgresql') {
+    const dot = table.indexOf('.')
+    if (dot > 0) return `${quoteIdent(driver, table.slice(0, dot))}.${quoteIdent(driver, table.slice(dot + 1))}`
   }
   return quoteIdent(driver, table)
 }
@@ -186,10 +191,10 @@ export function splitStatementsFor(driver: DbDriver | undefined, text: string): 
 }
 
 /** Statement dropping a table / view / routine from the schema sidebar (never offered on Redis). */
-export function dropStatement(driver: DbDriver | undefined, kind: 'table' | 'view' | 'function' | 'procedure', name: string): string {
+export function dropStatement(driver: DbDriver | undefined, kind: 'table' | 'view' | 'materialized_view' | 'function' | 'procedure', name: string): string {
   if (isMongo(driver)) return `${collectionRef(name)}.drop()`
   if (isRedis(driver)) throw new Error('A Redis key pattern cannot be dropped as a whole.')
-  const keyword = { table: 'TABLE', view: 'VIEW', function: 'FUNCTION', procedure: 'PROCEDURE' }[kind]
+  const keyword = { table: 'TABLE', view: 'VIEW', materialized_view: 'MATERIALIZED VIEW', function: 'FUNCTION', procedure: 'PROCEDURE' }[kind]
   return `DROP ${keyword} ${tableRef(driver, name)}`
 }
 
@@ -358,24 +363,56 @@ export function insertRowStatement(
   return `INSERT INTO ${tableRef(driver, table)} (${cols}) VALUES (${vals})`
 }
 
-/** Query of a table tab with the grid filters applied. */
-export function filteredTableQuery(
-  driver: DbDriver | undefined,
-  table: string,
-  filters: FilterRow[],
-  columns: QueryColumn[],
-): string {
-  const valid = filters.filter((f) => f.column && f.operator)
-  if (isMongo(driver)) {
-    if (valid.length === 0) return tableQuery(driver, table)
-    const clauses = valid.map((f) => {
-      const type = columns.find((c) => c.name === f.column)?.dataType ?? 'string'
-      const field = JSON.stringify(f.column)
+/**
+ * Operator of a filter typed as text that could not be turned into rows: its
+ * value is the WHERE clause (SQL) or the find filter (MongoDB), used as is.
+ */
+export const RAW_FILTER = 'RAW'
+
+/** Values of an IN / NOT IN filter: comma-separated. */
+export function filterListValues(value: string): string[] {
+  const values = value.split(',').map((v) => v.trim()).filter((v) => v !== '')
+  return values.length > 0 ? values : ['']
+}
+
+const validFilters = (filters: FilterRow[]): FilterRow[] =>
+  filters.filter((f) => (f.operator === RAW_FILTER ? f.value.trim() !== '' : f.column && f.operator))
+
+/** The WHERE clause of the grid filters, without the keyword ('' = no filter). */
+export function sqlFilterClause(driver: DbDriver | undefined, filters: FilterRow[]): string {
+  const valid = validFilters(filters)
+  return valid
+    .map((f) => {
+      if (f.operator === RAW_FILTER) return valid.length > 1 ? `(${f.value.trim()})` : f.value.trim()
+      const col = quoteIdent(driver, f.column)
+      if (f.operator === 'IS NULL') return `${col} IS NULL`
+      if (f.operator === 'IS NOT NULL') return `${col} IS NOT NULL`
+      if (f.operator === 'IN' || f.operator === 'NOT IN') {
+        return `${col} ${f.operator} (${filterListValues(f.value).map((v) => sqlString(driver, v)).join(', ')})`
+      }
+      return `${col} ${f.operator} ${sqlString(driver, f.value)}`
+    })
+    .join(' AND ')
+}
+
+/** The find filter of the grid filters (`{}` = no filter). */
+export function mongoFilterDocument(filters: FilterRow[], columns: QueryColumn[]): string {
+  const valid = validFilters(filters)
+  if (valid.length === 0) return '{}'
+  if (valid.length === 1 && valid[0]!.operator === RAW_FILTER) return valid[0]!.value.trim()
+  const clauses = valid.map((f) => {
+    if (f.operator === RAW_FILTER) return f.value.trim()
+    const type = columns.find((c) => c.name === f.column)?.dataType ?? 'string'
+    const field = JSON.stringify(f.column)
+    const clause = (() => {
       switch (f.operator) {
         case 'IS NULL': return `${field}: null`
         case 'IS NOT NULL': return `${field}: { $ne: null }`
         case 'LIKE':
         case 'ILIKE': return `${field}: { $regex: ${JSON.stringify(likeToRegex(f.value))}${f.operator === 'ILIKE' ? ', $options: "i"' : ''} }`
+        case 'NOT LIKE': return `${field}: { $not: { $regex: ${JSON.stringify(likeToRegex(f.value))} } }`
+        case 'IN':
+        case 'NOT IN': return `${field}: { ${f.operator === 'IN' ? '$in' : '$nin'}: [${filterListValues(f.value).map((v) => mongoLiteral(v, type)).join(', ')}] }`
         case '!=': return `${field}: { $ne: ${mongoLiteral(f.value, type)} }`
         case '>': return `${field}: { $gt: ${mongoLiteral(f.value, type)} }`
         case '<': return `${field}: { $lt: ${mongoLiteral(f.value, type)} }`
@@ -383,22 +420,27 @@ export function filteredTableQuery(
         case '<=': return `${field}: { $lte: ${mongoLiteral(f.value, type)} }`
         default: return `${field}: ${mongoLiteral(f.value, type)}`
       }
-    })
-    // One clause per filter inside $and: two filters on the same field must not overwrite each other.
-    return `${collectionRef(table)}.find({ $and: [${clauses.map((c) => `{ ${c} }`).join(', ')}] })`
+    })()
+    return `{ ${clause} }`
+  })
+  // One clause per filter inside $and: two filters on the same field must not overwrite each other.
+  return `{ $and: [${clauses.join(', ')}] }`
+}
+
+/** Query of a table tab with the grid filters applied. */
+export function filteredTableQuery(
+  driver: DbDriver | undefined,
+  table: string,
+  filters: FilterRow[],
+  columns: QueryColumn[],
+): string {
+  if (isMongo(driver)) {
+    const filter = mongoFilterDocument(filters, columns)
+    return filter === '{}' ? tableQuery(driver, table) : `${collectionRef(table)}.find(${filter})`
   }
-  if (isRedis(driver)) return redisFilteredScan(table, valid)
-  let sql = tableQuery(driver, table)
-  if (valid.length > 0) {
-    const clauses = valid.map((f) => {
-      const col = quoteIdent(driver, f.column)
-      if (f.operator === 'IS NULL') return `${col} IS NULL`
-      if (f.operator === 'IS NOT NULL') return `${col} IS NOT NULL`
-      return `${col} ${f.operator} ${sqlString(driver, f.value)}`
-    })
-    sql += ` WHERE ${clauses.join(' AND ')}`
-  }
-  return sql
+  if (isRedis(driver)) return redisFilteredScan(table, validFilters(filters))
+  const where = sqlFilterClause(driver, filters)
+  return where ? `${tableQuery(driver, table)} WHERE ${where}` : tableQuery(driver, table)
 }
 
 /**

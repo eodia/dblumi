@@ -48,6 +48,7 @@ fn schema_items(v: &Value) -> Vec<SchemaItem> {
                 ],
                 indexes: vec![],
                 foreign_keys: vec![],
+                schema: None,
             })
             .collect();
     }
@@ -61,6 +62,7 @@ fn schema_items(v: &Value) -> Vec<SchemaItem> {
             columns: serde_json::from_value(t["columns"].clone()).unwrap(),
             indexes: vec![],
             foreign_keys: vec![],
+            schema: None,
         })
         .collect()
 }
@@ -219,7 +221,7 @@ async fn setup(name: &str, configure: impl FnOnce(&mut Config)) -> Ctx {
         })
         .await
         .unwrap();
-    let token = jwt::sign(&state.config.jwt_secret, &user_id, &email, "user", Utc::now());
+    let token = jwt::sign(&state.config.jwt_secret, &user_id, &email, Utc::now());
 
     let file = dir.join("shop.db");
     {
@@ -259,18 +261,40 @@ impl Ctx {
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
-    /// The SSE events of `POST /api/v1/copilot`.
+    /// A request with any method, as `token`'s user.
+    async fn send(&self, method: Method, uri: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if body.is_some() {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
+        let req = req.body(body.map(|b| Body::from(b.to_string())).unwrap_or_else(Body::empty)).unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// The SSE events of `POST /api/v1/copilot`, without the saved conversation's.
     async fn ask(&self, question: &str) -> Vec<(String, Value)> {
-        let (status, headers, text) = self
-            .raw(
-                "/api/v1/copilot",
-                json!({
-                    "connectionId": self.connection_id,
-                    "messages": [{ "role": "user", "content": question }],
-                    "context": { "tabKind": "query", "tabName": "Q1", "sql": "SELECT 1" },
-                }),
-            )
+        let mut events = self
+            .chat(json!({
+                "connectionId": self.connection_id,
+                "messages": [{ "role": "user", "content": question }],
+                "context": { "tabKind": "query", "tabName": "Q1", "sql": "SELECT 1" },
+            }))
             .await;
+        if events.first().is_some_and(|(e, _)| e == "conversation") {
+            events.remove(0);
+        }
+        events
+    }
+
+    /// All the SSE events of `POST /api/v1/copilot`.
+    async fn chat(&self, body: Value) -> Vec<(String, Value)> {
+        let (status, headers, text) = self.raw("/api/v1/copilot", body).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert_eq!(headers[header::CONTENT_TYPE], "text/event-stream");
         text.split("\n\n")
@@ -550,6 +574,64 @@ async fn bodies_are_validated_like_zod() {
     assert_eq!(body, json!({ "type": "error", "message": "Connexion introuvable." }));
 }
 
+// ── Attachments ──
+
+fn with_files(connection_id: &str) -> Value {
+    json!({
+        "connectionId": connection_id,
+        "messages": [
+            { "role": "user", "content": "", "attachments": [
+                { "name": "notes.csv", "type": "text/csv", "data": "aWQsbmFtZQoxLEFkYQ==" },
+                { "name": "shot.png", "type": "image/png", "data": "iVBORw0KGgo=" },
+            ] },
+            { "role": "assistant", "content": "Vu." },
+            { "role": "user", "content": "Et donc ?" },
+        ],
+    })
+}
+
+#[tokio::test]
+async fn attachments_reach_the_provider_as_blocks() {
+    let (fake, base) = Fake::start(vec![anthropic_stream(&["ok"])]).await;
+    let ctx = setup("attachments-anthropic", anthropic(&base)).await;
+    let (status, _, text) = ctx.raw("/api/v1/copilot", with_files(&ctx.connection_id)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let messages = fake.seen()[0].2["messages"].clone();
+    assert_eq!(
+        messages[0]["content"],
+        json!([
+            { "type": "text", "text": "<piece_jointe nom=\"notes.csv\" format=\"texte\">\nid,name\n1,Ada\n</piece_jointe>" },
+            { "type": "text", "text": "<piece_jointe nom=\"shot.png\" format=\"image\"></piece_jointe>" },
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=" } },
+        ])
+    );
+    assert_eq!(messages[2], json!({ "role": "user", "content": "Et donc ?" }));
+
+    let mut reply = Reply::sse(&[openai_chunk(Some("ok"))]);
+    reply.body.push_str("data: [DONE]\n\n");
+    let (fake, base) = Fake::start(vec![reply]).await;
+    let ctx = setup("attachments-openai", openai(&base)).await;
+    let (status, _, text) = ctx.raw("/api/v1/copilot", with_files(&ctx.connection_id)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let user = fake.seen()[0].2["messages"][1].clone();
+    assert_eq!(user["content"][2], json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }));
+}
+
+#[tokio::test]
+async fn unsupported_attachments_answer_400() {
+    let ctx = setup("attachments-rejected", |_| {}).await;
+    let (status, body) = ctx
+        .call(
+            "/api/v1/copilot",
+            json!({ "connectionId": ctx.connection_id, "messages": [
+                { "role": "user", "content": "x", "attachments": [{ "name": "virus.exe", "data": "" }] },
+            ] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["message"].as_str().unwrap().starts_with("Format non pris en charge : virus.exe."), "{body}");
+}
+
 // ── POST /api/v1/import/map-columns ──
 
 #[tokio::test]
@@ -609,4 +691,399 @@ async fn map_columns_errors_answer_500() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["issues"].as_array().unwrap().len(), 3);
+}
+
+// ── Saved conversations ──
+
+/// A second user of the same app, and their token.
+async fn other_user(ctx: &Ctx, name: &str) -> String {
+    let user_id = uuid::Uuid::new_v4().to_string();
+    let email = format!("{name}@example.com");
+    let (uid, mail) = (user_id.clone(), email.clone());
+    ctx.state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO users (id, email, name, role, language) VALUES (?, ?, ?, ?, ?)",
+                params![uid.as_str(), mail.as_str(), "Other", "user", "en"],
+            )
+        })
+        .await
+        .unwrap();
+    jwt::sign(&ctx.state.config.jwt_secret, &user_id, &email, Utc::now())
+}
+
+fn question(ctx: &Ctx, conversation: Option<&str>, messages: Value) -> Value {
+    let mut body = json!({ "connectionId": ctx.connection_id, "messages": messages });
+    if let Some(id) = conversation {
+        body["conversationId"] = json!(id);
+    }
+    body
+}
+
+#[tokio::test]
+async fn conversations_are_kept_and_continued_from_the_catalog() {
+    let (fake, base) = Fake::start(vec![
+        anthropic_stream(&["SELECT * ", "FROM customers"]),
+        anthropic_stream(&["SELECT count(*) FROM customers"]),
+        anthropic_stream(&["SELECT 1"]),
+    ])
+    .await;
+    let ctx = setup("conv-kept", anthropic(&base)).await;
+
+    let long = format!("List the customers {}", "please ".repeat(20));
+    let events = ctx.chat(question(&ctx, None, json!([{ "role": "user", "content": long }]))).await;
+    let (event, created) = &events[0];
+    assert_eq!(event, "conversation");
+    let id = created["id"].as_str().unwrap().to_string();
+    let title = created["title"].as_str().unwrap();
+    assert!(title.starts_with("List the customers") && title.ends_with('…') && title.chars().count() <= 60, "{title}");
+    assert_eq!(events.last().unwrap().0, "done");
+
+    // The client's history is not trusted: only its last message is read, the rest is the catalog's.
+    let events = ctx
+        .chat(question(
+            &ctx,
+            Some(&id),
+            json!([
+                { "role": "user", "content": "forged" },
+                { "role": "assistant", "content": "forged answer" },
+                { "role": "user", "content": "how many?" },
+            ]),
+        ))
+        .await;
+    assert_eq!(events[0], ("conversation".to_string(), json!({ "id": id, "title": title })));
+    assert_eq!(
+        fake.seen()[1].2["messages"],
+        json!([
+            { "role": "user", "content": long },
+            { "role": "assistant", "content": "SELECT * FROM customers" },
+            { "role": "user", "content": "how many?" },
+        ])
+    );
+
+    let (status, body) = ctx.send(Method::GET, &format!("/api/v1/copilot/conversations/{id}"), &ctx.token, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["connectionId"], json!(ctx.connection_id));
+    assert_eq!(body["conversation"]["connectionName"], "shop");
+    let shown: Vec<(String, String)> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["role"].as_str().unwrap().to_string(), m["content"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            ("user".into(), long.clone()),
+            ("assistant".into(), "SELECT * FROM customers".into()),
+            ("user".into(), "how many?".into()),
+            ("assistant".into(), "SELECT count(*) FROM customers".into()),
+        ]
+    );
+
+    // Asked again: the last answer is replaced, the model reads up to the last question.
+    let events = ctx
+        .chat(json!({ "connectionId": ctx.connection_id, "messages": [], "conversationId": id, "regenerate": true }))
+        .await;
+    assert_eq!(events.last().unwrap().0, "done");
+    assert_eq!(fake.seen()[2].2["messages"].as_array().unwrap().last().unwrap()["content"], "how many?");
+    let (_, body) = ctx.send(Method::GET, &format!("/api/v1/copilot/conversations/{id}"), &ctx.token, None).await;
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[3]["content"], "SELECT 1");
+}
+
+#[tokio::test]
+async fn failed_answers_are_kept_but_not_sent_back() {
+    let (fake, base) = Fake::start(vec![
+        Reply::json(401, json!({ "type": "error", "error": { "type": "authentication_error", "message": "bad" } })),
+        anthropic_stream(&["ok"]),
+    ])
+    .await;
+    let ctx = setup("conv-failed", anthropic(&base)).await;
+    let events = ctx.chat(question(&ctx, None, json!([{ "role": "user", "content": "first" }]))).await;
+    let id = events[0].1["id"].as_str().unwrap().to_string();
+    assert_eq!(events[1], ("error".to_string(), json!({ "message": "Clé API invalide ou expirée." })));
+
+    let (_, body) = ctx.send(Method::GET, &format!("/api/v1/copilot/conversations/{id}"), &ctx.token, None).await;
+    assert_eq!(body["messages"][1]["role"], "assistant");
+    assert_eq!(body["messages"][1]["error"], "Clé API invalide ou expirée.");
+
+    ctx.chat(question(&ctx, Some(&id), json!([{ "role": "user", "content": "second" }]))).await;
+    assert_eq!(fake.seen()[1].2["messages"], json!([{ "role": "user", "content": "first\n\nsecond" }]));
+}
+
+#[tokio::test]
+async fn attachments_are_kept_by_name_without_images() {
+    let (fake, base) = Fake::start(vec![anthropic_stream(&["ok"]), anthropic_stream(&["ok"])]).await;
+    let ctx = setup("conv-files", anthropic(&base)).await;
+    let events = ctx
+        .chat(question(
+            &ctx,
+            None,
+            json!([{ "role": "user", "content": "", "attachments": [
+                { "name": "data.csv", "type": "text/csv", "size": 7, "data": "YSxiCjEsMg==" },
+                { "name": "shot.png", "type": "image/png", "data": "iVBORw0KGgo=" },
+            ] }]),
+        ))
+        .await;
+    let (event, created) = &events[0];
+    assert_eq!(event, "conversation");
+    assert_eq!(created["title"], "data.csv, shot.png");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let (_, body) = ctx.send(Method::GET, &format!("/api/v1/copilot/conversations/{id}"), &ctx.token, None).await;
+    assert_eq!(
+        body["messages"][0]["files"],
+        json!([{ "name": "data.csv", "size": 7, "type": "text/csv" }, { "name": "shot.png", "type": "image/png" }])
+    );
+    let conv = id.clone();
+    let blocks: String = ctx
+        .state
+        .db
+        .call(move |c| {
+            c.query_opt("SELECT blocks FROM copilot_messages WHERE conversation_id = ? AND role = 'user'", params![conv], |s| {
+                s.read::<String, _>(0)
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!blocks.contains("iVBORw0KGgo"), "{blocks}");
+
+    // The csv is read again by the model on the next turn; the image is only named.
+    ctx.chat(question(&ctx, Some(&id), json!([{ "role": "user", "content": "and?" }]))).await;
+    let sent = fake.seen()[1].2["messages"][0]["content"].to_string();
+    assert!(sent.contains("a,b") && sent.contains("shot.png") && !sent.contains("iVBORw0KGgo"), "{sent}");
+}
+
+#[tokio::test]
+async fn conversations_are_listed_renamed_and_deleted() {
+    let (_fake, base) = Fake::start((0..3).map(|_| anthropic_stream(&["ok"])).collect()).await;
+    let ctx = setup("conv-crud", anthropic(&base)).await;
+    let mut ids = Vec::new();
+    for q in ["orders by month", "top customers", "50% discount_codes"] {
+        let events = ctx.chat(question(&ctx, None, json!([{ "role": "user", "content": q }]))).await;
+        ids.push(events[0].1["id"].as_str().unwrap().to_string());
+    }
+
+    let list = |q: &str| format!("/api/v1/copilot/conversations{q}");
+    let (status, body) = ctx.send(Method::GET, &list(""), &ctx.token, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 3);
+    let titles: Vec<&str> = body["conversations"].as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, vec!["50% discount_codes", "top customers", "orders by month"]);
+
+    let (_, body) = ctx.send(Method::GET, &list("?limit=1&offset=1"), &ctx.token, None).await;
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(body["conversations"][0]["title"], "top customers");
+
+    // Wildcards are searched as text; answers are searched too.
+    let (_, body) = ctx.send(Method::GET, &list("?q=0%25"), &ctx.token, None).await;
+    assert_eq!(body["total"], 1);
+    let (_, body) = ctx.send(Method::GET, &list("?q=CUSTOMERS"), &ctx.token, None).await;
+    assert_eq!(body["total"], 1);
+    let (_, body) = ctx.send(Method::GET, &list("?q=_"), &ctx.token, None).await;
+    assert_eq!(body["total"], 1);
+    let (_, body) = ctx.send(Method::GET, &list("?q=ok"), &ctx.token, None).await;
+    assert_eq!(body["total"], 3);
+
+    let one = format!("/api/v1/copilot/conversations/{}", ids[0]);
+    let (status, body) = ctx.send(Method::PATCH, &one, &ctx.token, Some(json!({ "title": "  Monthly orders  " }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["title"], "Monthly orders");
+    let (status, _) = ctx.send(Method::PATCH, &one, &ctx.token, Some(json!({ "title": "   " }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = ctx.send(Method::DELETE, &one, &ctx.token, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = ctx.send(Method::GET, &one, &ctx.token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let gone = ids[0].clone();
+    let left: i64 = ctx
+        .state
+        .db
+        .call(move |c| c.query_opt("SELECT count(*) FROM copilot_messages WHERE conversation_id = ?", params![gone], |s| s.read::<i64, _>(0)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(left, 0, "the messages go with their conversation");
+
+    let (status, body) = ctx.send(Method::DELETE, &list(""), &ctx.token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["deleted"], 2);
+    let (_, body) = ctx.send(Method::GET, &list(""), &ctx.token, None).await;
+    assert_eq!(body["total"], 0);
+}
+
+#[tokio::test]
+async fn conversations_belong_to_their_user() {
+    let (fake, base) = Fake::start(vec![anthropic_stream(&["ok"])]).await;
+    let ctx = setup("conv-owner", anthropic(&base)).await;
+    let events = ctx.chat(question(&ctx, None, json!([{ "role": "user", "content": "mine" }]))).await;
+    let id = events[0].1["id"].as_str().unwrap().to_string();
+    let other = other_user(&ctx, "conv-owner-other").await;
+
+    let one = format!("/api/v1/copilot/conversations/{id}");
+    let (_, body) = ctx.send(Method::GET, "/api/v1/copilot/conversations", &other, None).await;
+    assert_eq!(body["total"], 0);
+    assert_eq!(ctx.send(Method::GET, &one, &other, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ctx.send(Method::PATCH, &one, &other, Some(json!({ "title": "x" }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(ctx.send(Method::DELETE, &one, &other, None).await.0, StatusCode::NOT_FOUND);
+    let (_, body) = ctx.send(Method::DELETE, "/api/v1/copilot/conversations", &other, None).await;
+    assert_eq!(body["deleted"], 0);
+
+    // Another user's conversation is refused by the chat too, before the model is asked.
+    let file = scratch_dir("conv-owner-other").join("other.db");
+    sqlite::open(&file).unwrap();
+    let (status, body) = ctx
+        .send(
+            Method::POST,
+            "/api/v1/connections",
+            &other,
+            Some(json!({ "name": "other", "driver": "sqlite", "filePath": file.to_string_lossy() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let other_connection = body["connection"]["id"].as_str().unwrap().to_string();
+    let (status, body) = ctx
+        .send(
+            Method::POST,
+            "/api/v1/copilot",
+            &other,
+            Some(json!({
+                "connectionId": other_connection,
+                "messages": [{ "role": "user", "content": "x" }],
+                "conversationId": id,
+            })),
+        )
+        .await;
+    dblumi_engine::release(&other_connection);
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["message"], "Conversation introuvable.");
+    assert_eq!(fake.seen().len(), 1, "a refused turn never reaches the model");
+
+    let (status, body) = ctx.send(Method::GET, &one, &ctx.token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn deleting_a_connection_keeps_its_conversations() {
+    let (_fake, base) = Fake::start(vec![anthropic_stream(&["ok"])]).await;
+    let ctx = setup("conv-connection", anthropic(&base)).await;
+    let events = ctx.chat(question(&ctx, None, json!([{ "role": "user", "content": "hi" }]))).await;
+    let id = events[0].1["id"].as_str().unwrap().to_string();
+    let conn = ctx.connection_id.clone();
+    ctx.state.db.call(move |c| c.execute("DELETE FROM connections WHERE id = ?", params![conn])).await.unwrap();
+    let (status, body) = ctx.send(Method::GET, &format!("/api/v1/copilot/conversations/{id}"), &ctx.token, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["conversation"]["connectionId"], Value::Null);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+}
+
+// ── POST /api/v1/copilot/fix and /explain ──
+
+fn anthropic_message(text: &str) -> Reply {
+    Reply::json(200, json!({ "id": "m", "type": "message", "role": "assistant", "content": [{ "type": "text", "text": text }] }))
+}
+
+#[tokio::test]
+async fn fix_returns_the_parsed_correction_with_the_schema_as_context() {
+    let answer = "```json\n{\"sql\": \"SELECT email FROM customers\", \"explanation\": \"La colonne s'appelle email.\"}\n```";
+    let (fake, base) = Fake::start(vec![anthropic_message(answer)]).await;
+    let ctx = setup("assist-fix", anthropic(&base)).await;
+    let (status, body) = ctx
+        .call(
+            "/api/v1/copilot/fix",
+            json!({ "connectionId": ctx.connection_id, "sql": "SELECT emial FROM customers", "error": "no such column: emial", "locale": "fr" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "sql": "SELECT email FROM customers", "explanation": "La colonne s'appelle email." }));
+
+    let seen = fake.seen();
+    let sent = &seen[0].2;
+    assert!(sent.get("stream").is_none());
+    let system = sent["system"].as_str().unwrap();
+    assert!(system.contains("Dialect: SQLite"), "{system}");
+    assert!(system.contains("in French"), "{system}");
+    let user = sent["messages"][0]["content"].as_str().unwrap();
+    assert!(user.contains("TABLE customers (\n  id integer PRIMARY KEY"), "{user}");
+    assert!(user.contains("no such column: emial"), "{user}");
+}
+
+#[tokio::test]
+async fn fix_answers_502_when_the_answer_holds_no_statement() {
+    let (_fake, base) = Fake::start(vec![anthropic_message("Sorry, I can't.")]).await;
+    let ctx = setup("assist-fix-garbage", anthropic(&base)).await;
+    let (status, body) = ctx
+        .call("/api/v1/copilot/fix", json!({ "connectionId": ctx.connection_id, "sql": "SELEC 1", "error": "syntax error" }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+}
+
+#[tokio::test]
+async fn explain_streams_the_answer() {
+    let (fake, base) = Fake::start(vec![anthropic_stream(&["### In short", "\nIt lists."])]).await;
+    let ctx = setup("assist-explain", anthropic(&base)).await;
+    let (status, headers, text) =
+        ctx.raw("/api/v1/copilot/explain", json!({ "connectionId": ctx.connection_id, "sql": "SELECT * FROM customers", "locale": "en" })).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(headers[header::CONTENT_TYPE], "text/event-stream");
+    assert!(text.contains("event: text\ndata: {\"text\":\"### In short\"}"), "{text}");
+    assert!(text.ends_with("event: done\ndata: {}\n\n"), "{text}");
+    let system = fake.seen()[0].2["system"].as_str().unwrap().to_string();
+    assert!(system.contains("Answer in English"), "{system}");
+}
+
+#[tokio::test]
+async fn assist_routes_need_auth_ai_access_and_quota() {
+    let ctx = setup("assist-guards", |c| c.ai_hourly_quota = Some(1)).await;
+    let body = json!({ "connectionId": ctx.connection_id, "sql": "SELECT 1", "error": "boom" });
+
+    // No session.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/copilot/fix")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    assert_eq!(ctx.app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    // AI not configured: refused before anything else.
+    for uri in ["/api/v1/copilot/fix", "/api/v1/copilot/explain"] {
+        let (status, body) = ctx.call(uri, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body["title"].as_str().unwrap().contains("n'est pas configuré"), "{body}");
+    }
+
+    // Validation.
+    let (status, _) = ctx.call("/api/v1/copilot/fix", json!({ "connectionId": ctx.connection_id, "sql": "SELECT 1" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = ctx.call("/api/v1/copilot/explain", json!({ "connectionId": "nope", "sql": "SELECT 1" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Another user's connection, then the shared hourly quota.
+    let (fake, base) = Fake::start(vec![anthropic_stream(&["ok"])]).await;
+    let ctx = setup("assist-access", |c| {
+        anthropic(&base)(c);
+        c.ai_hourly_quota = Some(1);
+    })
+    .await;
+    let other = other_user(&ctx, "assist-access-other").await;
+    let (status, _) = ctx
+        .send(Method::POST, "/api/v1/copilot/explain", &other, Some(json!({ "connectionId": ctx.connection_id, "sql": "SELECT 1" })))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let explain = json!({ "connectionId": ctx.connection_id, "sql": "SELECT 1" });
+    let (status, _, _) = ctx.raw("/api/v1/copilot/explain", explain.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let fix = json!({ "connectionId": ctx.connection_id, "sql": "SELECT 1", "error": "boom" });
+    let (status, body) = ctx.call("/api/v1/copilot/fix", fix).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["code"], "AI_QUOTA_EXCEEDED");
+    assert_eq!(fake.seen().len(), 1, "only the allowed call reached the model");
 }

@@ -227,6 +227,7 @@ pub fn build_schema(col_rows: &[Row], fk_rows: &[Row]) -> DbSchema {
                     columns: vec![],
                     indexes: vec![],
                     foreign_keys: vec![],
+                    schema: None,
                 });
                 tables.len() - 1
             }

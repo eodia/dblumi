@@ -1,0 +1,25 @@
+[package]
+name = "dblumi-compare"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dblumi_compare"
+
+[dependencies]
+dblumi_base = { workspace = true }
+dblumi_engine = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+log = { workspace = true }
+regex = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
+http-body-util = { workspace = true }
+uuid = { workspace = true }
+sqlite = { workspace = true }

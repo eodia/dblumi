@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware'
 import { toast } from 'sonner'
 import { api, readSSE } from '@/api/client'
 import type { DbDriver } from '@/api/connections'
+import type { ApiRequestSpec } from '@/lib/api-client/types'
 import { splitStatementsFor, tableQuery } from '@/lib/query-dialect'
 import { copyText, uuid } from '@/lib/utils'
 
@@ -48,7 +49,17 @@ export type TabResult = {
   executedSql: string | null
 }
 
-export type TabKind = 'query' | 'table' | 'function'
+export type TabKind = 'query' | 'table' | 'function' | 'api'
+
+/** An HTTP request of an API collection, open in a tab. */
+export type ApiTabState = {
+  collectionId: string
+  /** null: a draft never saved into the collection. */
+  requestId: string | null
+  folderId: string | null
+  spec: ApiRequestSpec
+  dirty: boolean
+}
 
 export type FunctionParam = { name: string; type: string; value: string }
 
@@ -74,9 +85,13 @@ export type QueryTab = {
   savedQueryId: string | null
   functionParams: FunctionParam[]
   connectionId: string | null
+  /** Database of the server the tab runs on, when not the connection's own (explorer). */
+  database?: string | null
   collaborative: boolean
   unreadChat: number
   filters: FilterRow[]
+  /** Only on `api` tabs. */
+  api?: ApiTabState | undefined
 }
 
 const DEFAULT_PAGE_SIZE = 100
@@ -104,15 +119,21 @@ type ExecuteOptions = {
   split?: boolean
 }
 
+/** A connection, on one of its server's databases (null = its own). */
+export type DbTarget = { connectionId: string; database?: string | null }
+
 type EditorState = {
   tabs: QueryTab[]
   activeTabId: string
   activeConnectionId: string | null
+  /** Database the active connection is browsed on; null = the connection's own. */
+  activeDatabase: string | null
   selection: string
   /** Driver of every known connection, synced from the connection list. */
   connectionDrivers: Record<string, DbDriver>
 
-  setActiveConnection: (id: string | null) => void
+  /** Also moves the active query tab to this connection (and database). */
+  setActiveConnection: (id: string | null, database?: string | null) => void
   setConnectionDrivers: (drivers: Record<string, DbDriver>) => void
   setActiveTab: (id: string) => void
   addTab: () => void
@@ -121,9 +142,19 @@ type EditorState = {
   setSelection: (text: string) => void
   setSavedQueryId: (id: string | null) => void
   loadQuery: (sql: string, name: string) => void
-  openQuery: (sql: string, name: string, savedQueryId?: string, collaborative?: boolean) => void
-  openTable: (tableName: string) => Promise<void>
-  openFunction: (name: string, source: string, params: Array<{ name: string; type: string }>) => void
+  /** `target`: where the query runs (a saved query's connection and database); the active one otherwise. */
+  openQuery: (sql: string, name: string, savedQueryId?: string, collaborative?: boolean, target?: DbTarget) => void
+  openTable: (tableName: string, target?: DbTarget) => Promise<void>
+  openFunction: (name: string, source: string, params: Array<{ name: string; type: string }>, target?: DbTarget) => void
+  /** New query tab on a connection / database, optionally with SQL. */
+  openQueryOn: (target: DbTarget, sql?: string) => void
+  /** Opens a saved request of a collection (focuses its tab when already open). */
+  openApiRequest: (collectionId: string, request: { id: string; name: string; folderId: string | null; spec: ApiRequestSpec }) => void
+  /** Opens a new unsaved request in a collection. */
+  openApiDraft: (collectionId: string, draft: { name: string; folderId?: string | null | undefined; spec: ApiRequestSpec }) => void
+  updateApiTab: (tabId: string, patch: Partial<ApiTabState> & { name?: string | undefined }) => void
+  /** Closes, without asking, the tabs of a deleted API collection. */
+  closeApiCollectionTabs: (collectionId: string) => void
   setFunctionParams: (params: FunctionParam[]) => void
   reorderTabs: (fromId: string, toId: string) => void
   closeOthers: (id: string) => void
@@ -162,11 +193,11 @@ type EditorState = {
   resetUnread: (tabId: string) => void
 }
 
-function makeQueryTab(n: number, connectionId: string | null = null): QueryTab {
-  return { id: uuid(), name: `Query ${n}`, kind: 'query', sql: '', originalSql: '', result: emptyResult(), panels: [], activePanelIndex: 0, savedQueryId: null, functionParams: [], connectionId, collaborative: false, unreadChat: 0, filters: [] }
+function makeQueryTab(n: number, connectionId: string | null = null, database: string | null = null): QueryTab {
+  return { id: uuid(), name: `Query ${n}`, kind: 'query', sql: '', originalSql: '', result: emptyResult(), panels: [], activePanelIndex: 0, savedQueryId: null, functionParams: [], connectionId, database, collaborative: false, unreadChat: 0, filters: [] }
 }
 
-function makeTableTab(tableName: string, connectionId: string | null, driver: DbDriver | undefined): QueryTab {
+function makeTableTab(tableName: string, connectionId: string | null, database: string | null, driver: DbDriver | undefined): QueryTab {
   const sql = tableQuery(driver, tableName)
   return {
     id: uuid(),
@@ -177,6 +208,7 @@ function makeTableTab(tableName: string, connectionId: string | null, driver: Db
     savedQueryId: null,
     functionParams: [],
     connectionId,
+    database,
     collaborative: false,
     unreadChat: 0,
     filters: [],
@@ -199,27 +231,11 @@ function patchResult(
 }
 
 // ── localStorage helpers ──────────────────────────────
-export type QueryHistoryEntry = {
-  sql: string
-  connectionId: string
-  executedAt: string
-  durationMs: number
-}
-
 export type TableVisitEntry = {
   tableName: string
   connectionId: string
   visitCount: number
   lastVisited: string
-}
-
-export function saveQueryHistory(sql: string, connectionId: string, durationMs: number) {
-  try {
-    const key = 'dblumi:qhistory'
-    const existing: QueryHistoryEntry[] = JSON.parse(localStorage.getItem(key) ?? '[]')
-    const entry: QueryHistoryEntry = { sql: sql.trim(), connectionId, executedAt: new Date().toISOString(), durationMs }
-    localStorage.setItem(key, JSON.stringify([entry, ...existing].slice(0, 50)))
-  } catch { /* localStorage may be unavailable */ }
 }
 
 export function recordTableVisit(tableName: string, connectionId: string) {
@@ -260,7 +276,7 @@ function beginRun(key: string): Run {
 const countKey = (tabId: string) => `${tabId}:count`
 
 /** Batches stopped by the guardrail (nothing ran yet), replayed as a whole on confirmation. */
-const blockedRuns = new Map<string, { connectionId: string; statements: string[]; pageSize: number }>()
+const blockedRuns = new Map<string, { connectionId: string; database: string | null; statements: string[]; pageSize: number }>()
 
 type HttpError = { status: number; body: Record<string, unknown> }
 
@@ -276,7 +292,7 @@ function guardrailOf(resp: HttpError): GuardrailInfo | null {
  * Returns what ended the run.
  */
 async function streamQuery(
-  body: { connectionId: string; sql: string; limit: number; offset: number; force: boolean; sort?: SortEntry[] },
+  body: { connectionId: string; database?: string | undefined; sql: string; limit: number; offset: number; force: boolean; sort?: SortEntry[]; source?: 'editor' | 'table' },
   run: Run,
   patch: (p: Partial<TabResult> | ((r: TabResult) => Partial<TabResult>)) => void,
   options: { keepColumns?: boolean } = {},
@@ -339,6 +355,7 @@ async function streamQuery(
 /** Total row count of a read, computed server-side for every dialect (optional). */
 async function fetchTotalCount(
   connectionId: string,
+  database: string | null,
   sql: string,
   tabId: string,
   getState: () => { tabs: QueryTab[] },
@@ -346,7 +363,7 @@ async function fetchTotalCount(
 ) {
   const run = beginRun(countKey(tabId))
   try {
-    const { total } = await api.post<{ total: number | null }>('/query/count', { connectionId, sql })
+    const { total } = await api.post<{ total: number | null }>('/query/count', { connectionId, database: database ?? undefined, sql })
     if (run.isCurrent() && total !== null) {
       setState({ tabs: patchResult(getState().tabs, tabId, { totalCount: total }) })
     }
@@ -354,6 +371,7 @@ async function fetchTotalCount(
 }
 
 function isTabDirty(tab: QueryTab): boolean {
+  if (tab.kind === 'api') return !!tab.api?.dirty
   return tab.kind !== 'table' && tab.sql !== tab.originalSql
 }
 
@@ -379,6 +397,8 @@ function forceCloseTab(tabs: QueryTab[], activeTabId: string, id: string): { tab
 type PersistedState = {
   tabs: QueryTab[]
   activeTabId: string
+  activeConnectionId?: string | null
+  activeDatabase?: string | null
 }
 
 function partialize(state: EditorState): PersistedState {
@@ -392,6 +412,8 @@ function partialize(state: EditorState): PersistedState {
       collaborative: false,
     })),
     activeTabId: state.activeTabId,
+    activeConnectionId: state.activeConnectionId,
+    activeDatabase: state.activeDatabase,
   }
 }
 
@@ -405,22 +427,23 @@ export const useEditorStore = create<EditorState>()(
         set({ tabs: patchResult(get().tabs, tabId, p) })
 
       /** Full run of one statement in a tab: result + total count. */
-      const runSingle = async (connectionId: string, tabId: string, sql: string, force: boolean, sorts: SortEntry[] = []) => {
+      const runSingle = async (connectionId: string, database: string | null, tabId: string, sql: string, force: boolean, sorts: SortEntry[] = []) => {
         const tab = get().tabs.find((t) => t.id === tabId)
         if (!tab) return 'aborted' as const
         const run = beginRun(tabId)
         const [outcome] = await Promise.all([
-          streamQuery({ connectionId, sql, limit: tab.result.pageSize, offset: 0, force, sort: sorts }, run, patchTab(tabId)),
-          fetchTotalCount(connectionId, sql, tabId, get, set),
+          // The server records editor runs in the query history, not table browsing.
+          streamQuery({ connectionId, database: database ?? undefined, sql, limit: tab.result.pageSize, offset: 0, force, sort: sorts, source: tab.kind === 'table' ? 'table' : 'editor' }, run, patchTab(tabId)),
+          fetchTotalCount(connectionId, database, sql, tabId, get, set),
         ])
         return outcome
       }
 
       /** Next page of the current result (columns kept). */
-      const runPage = async (connectionId: string, tabId: string, sql: string, pageSize: number, offset: number, sorts: SortEntry[]) => {
+      const runPage = async (connectionId: string, database: string | null, tabId: string, sql: string, pageSize: number, offset: number, sorts: SortEntry[]) => {
         const run = beginRun(tabId)
         // Pagination re-runs a statement the user already ran (and confirmed): force.
-        await streamQuery({ connectionId, sql, limit: pageSize, offset, force: true, sort: sorts }, run, patchTab(tabId), { keepColumns: true })
+        await streamQuery({ connectionId, database: database ?? undefined, sql, limit: pageSize, offset, force: true, sort: sorts }, run, patchTab(tabId), { keepColumns: true })
       }
 
       /**
@@ -431,6 +454,7 @@ export const useEditorStore = create<EditorState>()(
        */
       const runMulti = async (
         connectionId: string,
+        database: string | null,
         statements: string[],
         tabId: string,
         pageSize: number,
@@ -470,7 +494,7 @@ export const useEditorStore = create<EditorState>()(
 
         let current = -1
         try {
-          for await (const { event, data } of readSSE('/query/batch', { connectionId, statements, limit: pageSize, force }, run.signal)) {
+          for await (const { event, data } of readSSE('/query/batch', { connectionId, database: database ?? undefined, statements, limit: pageSize, force }, run.signal)) {
             if (!run.isCurrent()) return
             if (event === '__http') {
               const resp = data as HttpError
@@ -479,7 +503,7 @@ export const useEditorStore = create<EditorState>()(
               const guardrail = guardrailOf(resp)
               if (guardrail) {
                 patchPanel(index)({ status: 'idle', guardrail })
-                blockedRuns.set(tabId, { connectionId, statements, pageSize })
+                blockedRuns.set(tabId, { connectionId, database, statements, pageSize })
               } else {
                 const msg = (resp.body['message'] ?? resp.body['title'] ?? 'Unknown error') as string
                 patchPanel(index)({ status: 'error', error: msg })
@@ -503,7 +527,6 @@ export const useEditorStore = create<EditorState>()(
                 durationMs: d.durationMs,
                 ...(d.total !== undefined ? { totalCount: d.total } : {}),
               })
-              saveQueryHistory(statements[current] ?? '', connectionId, d.durationMs)
             } else if (event === 'error') {
               const d = data as { message: string; detail?: string }
               const msg = d.message || 'Query execution failed'
@@ -526,13 +549,13 @@ export const useEditorStore = create<EditorState>()(
 
       /** Runs `text` in the active tab: several statements → panels, one → a plain result. */
       const execute = async (text: string, { force = false, split = true }: ExecuteOptions = {}): Promise<boolean> => {
-        const { activeConnectionId, activeTabId, connectionDrivers } = get()
+        const { activeConnectionId, activeDatabase, activeTabId, connectionDrivers } = get()
         const tab = get().tabs.find((t) => t.id === activeTabId)
         if (!activeConnectionId || !tab || !text.trim()) return false
         const statements = split ? splitStatementsFor(connectionDrivers[activeConnectionId], text) : [text.trim()]
 
         if (statements.length > 1) {
-          await runMulti(activeConnectionId, statements, activeTabId, tab.result.pageSize, force)
+          await runMulti(activeConnectionId, activeDatabase, statements, activeTabId, tab.result.pageSize, force)
           const final = get().tabs.find((t) => t.id === activeTabId)
           return !!final && final.panels.length > 0 && final.panels.every((p) => p.status === 'done')
         }
@@ -545,20 +568,18 @@ export const useEditorStore = create<EditorState>()(
             ? { ...t, panels: [], activePanelIndex: 0, result: { ...t.result, page: 0, totalCount: null, sortBy: null, sortMulti: [], executedSql: singleSql } }
             : t,
         ))
-        const outcome = await runSingle(activeConnectionId, activeTabId, singleSql, force)
-        const done = get().tabs.find((t) => t.id === activeTabId)
-        if (outcome === 'done' && done) saveQueryHistory(singleSql, activeConnectionId, done.result.durationMs)
+        const outcome = await runSingle(activeConnectionId, activeDatabase, activeTabId, singleSql, force)
         return outcome === 'done'
       }
 
       /** Re-runs the current result with a new sort (count is unaffected by the sort). */
       const resort = async (sorts: SortEntry[]) => {
-        const { activeConnectionId, tabs, activeTabId } = get()
+        const { activeConnectionId, activeDatabase, tabs, activeTabId } = get()
         const tab = tabs.find((t) => t.id === activeTabId)
         if (!activeConnectionId || !tab?.sql.trim() || batchRunning(tab)) return
         const baseSql = tab.result.executedSql ?? tab.sql
         set({ tabs: patchResult(get().tabs, activeTabId, { page: 0, sortBy: sorts[0] ?? null, sortMulti: sorts, totalCount: null }) })
-        await runSingle(activeConnectionId, activeTabId, baseSql, true, sorts)
+        await runSingle(activeConnectionId, activeDatabase, activeTabId, baseSql, true, sorts)
       }
 
       const currentSorts = (r: TabResult): SortEntry[] => (r.sortMulti.length > 0 ? r.sortMulti : r.sortBy ? [r.sortBy] : [])
@@ -573,12 +594,21 @@ export const useEditorStore = create<EditorState>()(
         tabs: [fallbackTab],
         activeTabId: fallbackTab.id,
         activeConnectionId: null,
+        activeDatabase: null,
         selection: '',
         connectionDrivers: {},
         pendingCsvImport: null,
         setPendingCsvImport: (table) => set({ pendingCsvImport: table }),
 
-        setActiveConnection: (id) => set({ activeConnectionId: id }),
+        setActiveConnection: (id, database = null) => {
+          const { tabs, activeTabId } = get()
+          set({
+            activeConnectionId: id,
+            activeDatabase: id ? database : null,
+            // A query tab runs where the user points it; tables and functions stay put.
+            tabs: tabs.map((t) => (t.id === activeTabId && t.kind === 'query' && id ? { ...t, connectionId: id, database } : t)),
+          })
+        },
         setConnectionDrivers: (drivers) => {
           // No-op when nothing changed: callers sync on every render of the connection
           // list, and a new object each time would re-render every subscriber forever.
@@ -589,15 +619,16 @@ export const useEditorStore = create<EditorState>()(
         },
         setActiveTab: (id) => {
           const tab = get().tabs.find((t) => t.id === id)
-          const updates: Partial<{ activeTabId: string; activeConnectionId: string | null }> = { activeTabId: id }
-          // Auto-switch connection if the tab has a different one
-          if (tab?.connectionId && tab.connectionId !== get().activeConnectionId) {
+          const updates: Partial<{ activeTabId: string; activeConnectionId: string | null; activeDatabase: string | null }> = { activeTabId: id }
+          // Auto-switch connection (and database) to the tab's
+          if (tab?.connectionId) {
             updates.activeConnectionId = tab.connectionId
+            updates.activeDatabase = tab.database ?? null
           }
           set(updates)
           // Auto-run table tabs that have no results yet (e.g. restored from localStorage)
           if (tab?.kind === 'table' && tab.result.status === 'idle' && tab.result.rows.length === 0 && tab.connectionId) {
-            void runSingle(tab.connectionId, tab.id, tab.sql, false, currentSorts(tab.result))
+            void runSingle(tab.connectionId, tab.database ?? null, tab.id, tab.sql, false, currentSorts(tab.result))
           }
         },
         setSelection: (text) => set({ selection: text }),
@@ -607,8 +638,8 @@ export const useEditorStore = create<EditorState>()(
         },
 
         addTab: () => {
-          const { tabs, activeConnectionId } = get()
-          const tab = makeQueryTab(tabs.filter((t) => t.kind === 'query').length + 1, activeConnectionId)
+          const { tabs, activeConnectionId, activeDatabase } = get()
+          const tab = makeQueryTab(tabs.filter((t) => t.kind === 'query').length + 1, activeConnectionId, activeDatabase)
           set({ tabs: [...tabs, tab], activeTabId: tab.id })
         },
 
@@ -638,19 +669,21 @@ export const useEditorStore = create<EditorState>()(
           })
         },
 
-        openQuery: (sql, name, savedQueryId, collaborative) => {
-          const { tabs, activeConnectionId } = get()
+        openQuery: (sql, name, savedQueryId, collaborative, target) => {
+          const { tabs } = get()
+          const activeConnectionId = target ? target.connectionId : get().activeConnectionId
+          const activeDatabase = target ? target.database ?? null : get().activeDatabase
           const displayName = name.length > 20 ? name.slice(0, 20) + '…' : name
           // A saved query is identified by its id: two long names may share the same 20 first characters.
           const existing = savedQueryId
             ? tabs.find((t) => t.savedQueryId === savedQueryId)
             : tabs.find((t) => t.kind === 'query' && !t.savedQueryId && t.name === displayName)
           if (existing) {
-            set({ activeTabId: existing.id })
+            get().setActiveTab(existing.id)
             return
           }
           const tab: QueryTab = {
-            ...makeQueryTab(tabs.filter((t) => t.kind === 'query').length + 1, activeConnectionId),
+            ...makeQueryTab(tabs.filter((t) => t.kind === 'query').length + 1, activeConnectionId, activeDatabase),
             sql,
             originalSql: sql,
             name: displayName,
@@ -659,30 +692,44 @@ export const useEditorStore = create<EditorState>()(
             panels: [],
             activePanelIndex: 0,
           }
-          set({ tabs: [...get().tabs, tab], activeTabId: tab.id })
+          set({ tabs: [...get().tabs, tab], activeTabId: tab.id, activeConnectionId, activeDatabase })
         },
 
-        openTable: async (tableName) => {
-          const { tabs, activeConnectionId, connectionDrivers } = get()
-          if (activeConnectionId) recordTableVisit(tableName, activeConnectionId)
-          const existing = tabs.find((t) => t.kind === 'table' && t.name === tableName && t.connectionId === activeConnectionId)
+        openTable: async (tableName, target) => {
+          const { tabs, connectionDrivers } = get()
+          const connectionId = target ? target.connectionId : get().activeConnectionId
+          const database = target ? target.database ?? null : get().activeDatabase
+          if (connectionId) recordTableVisit(tableName, connectionId)
+          const existing = tabs.find((t) => t.kind === 'table' && t.name === tableName && t.connectionId === connectionId && (t.database ?? null) === database)
           if (existing) {
-            set({ activeTabId: existing.id })
+            get().setActiveTab(existing.id)
             return
           }
-          const driver = activeConnectionId ? connectionDrivers[activeConnectionId] : undefined
-          const tab = makeTableTab(tableName, activeConnectionId, driver)
-          set({ tabs: [...get().tabs, tab], activeTabId: tab.id })
-          if (activeConnectionId) {
-            await runSingle(activeConnectionId, tab.id, tab.sql, false)
+          const driver = connectionId ? connectionDrivers[connectionId] : undefined
+          const tab = makeTableTab(tableName, connectionId, database, driver)
+          set({ tabs: [...get().tabs, tab], activeTabId: tab.id, activeConnectionId: connectionId, activeDatabase: database })
+          if (connectionId) {
+            await runSingle(connectionId, database, tab.id, tab.sql, false)
           }
         },
 
-        openFunction: (name, source, params) => {
-          const { tabs, activeConnectionId } = get()
-          const existing = tabs.find((t) => t.kind === 'function' && t.name === name && t.connectionId === activeConnectionId)
+        openQueryOn: (target, sql = '') => {
+          const { tabs } = get()
+          const tab: QueryTab = {
+            ...makeQueryTab(tabs.filter((t) => t.kind === 'query').length + 1, target.connectionId, target.database ?? null),
+            sql,
+            originalSql: sql,
+          }
+          set({ tabs: [...tabs, tab], activeTabId: tab.id, activeConnectionId: target.connectionId, activeDatabase: target.database ?? null })
+        },
+
+        openFunction: (name, source, params, target) => {
+          const { tabs } = get()
+          const activeConnectionId = target ? target.connectionId : get().activeConnectionId
+          const database = target ? target.database ?? null : get().activeDatabase
+          const existing = tabs.find((t) => t.kind === 'function' && t.name === name && t.connectionId === activeConnectionId && (t.database ?? null) === database)
           if (existing) {
-            set({ activeTabId: existing.id })
+            get().setActiveTab(existing.id)
             return
           }
           const tab: QueryTab = {
@@ -696,12 +743,13 @@ export const useEditorStore = create<EditorState>()(
             savedQueryId: null,
             functionParams: params.map((p) => ({ ...p, value: '' })),
             connectionId: activeConnectionId,
+            database,
             collaborative: false,
             unreadChat: 0,
             filters: [],
             originalSql: source,
           }
-          set({ tabs: [...get().tabs, tab], activeTabId: tab.id })
+          set({ tabs: [...get().tabs, tab], activeTabId: tab.id, activeConnectionId, activeDatabase: database })
         },
 
         setFunctionParams: (params) => {
@@ -748,12 +796,12 @@ export const useEditorStore = create<EditorState>()(
         },
 
         reloadTab: async () => {
-          const { activeConnectionId, tabs, activeTabId } = get()
+          const { activeConnectionId, activeDatabase, tabs, activeTabId } = get()
           const tab = tabs.find((t) => t.id === activeTabId)
           if (!activeConnectionId || !tab?.sql.trim() || batchRunning(tab)) return
           const baseSql = tab.result.executedSql ?? tab.sql
           set({ tabs: patchResult(get().tabs, activeTabId, { page: 0, totalCount: null }) })
-          await runSingle(activeConnectionId, activeTabId, baseSql, true, currentSorts(tab.result))
+          await runSingle(activeConnectionId, activeDatabase, activeTabId, baseSql, true, currentSorts(tab.result))
         },
 
         executeQuery: async (force = false) => {
@@ -770,23 +818,23 @@ export const useEditorStore = create<EditorState>()(
         executeSql: (sql, { force = true, split = true } = {}) => execute(sql, { force, split }),
 
         goToPage: async (page: number) => {
-          const { activeConnectionId, tabs, activeTabId } = get()
+          const { activeConnectionId, activeDatabase, tabs, activeTabId } = get()
           const tab = tabs.find((t) => t.id === activeTabId)
           if (!activeConnectionId || !tab || batchRunning(tab)) return
           const baseSql = tab.result.executedSql ?? tab.sql
           if (!baseSql.trim()) return
           set({ tabs: patchResult(get().tabs, activeTabId, { page }) })
-          await runPage(activeConnectionId, activeTabId, baseSql, tab.result.pageSize, page * tab.result.pageSize, currentSorts(tab.result))
+          await runPage(activeConnectionId, activeDatabase, activeTabId, baseSql, tab.result.pageSize, page * tab.result.pageSize, currentSorts(tab.result))
         },
 
         setResultPageSize: async (size: number) => {
-          const { activeConnectionId, tabs, activeTabId } = get()
+          const { activeConnectionId, activeDatabase, tabs, activeTabId } = get()
           const tab = tabs.find((t) => t.id === activeTabId)
           if (!activeConnectionId || !tab || batchRunning(tab)) return
           const baseSql = tab.result.executedSql ?? tab.sql
           if (!baseSql.trim()) return
           set({ tabs: patchResult(get().tabs, activeTabId, { page: 0, pageSize: size }) })
-          await runPage(activeConnectionId, activeTabId, baseSql, size, 0, currentSorts(tab.result))
+          await runPage(activeConnectionId, activeDatabase, activeTabId, baseSql, size, 0, currentSorts(tab.result))
         },
 
         sortByColumn: async (column: string, additive = false) => {
@@ -834,7 +882,7 @@ export const useEditorStore = create<EditorState>()(
           const blocked = blockedRuns.get(activeTabId)
           set({ tabs: patchResult(get().tabs, activeTabId, { guardrail: null }) })
           if (blocked) {
-            await runMulti(blocked.connectionId, blocked.statements, activeTabId, blocked.pageSize, true)
+            await runMulti(blocked.connectionId, blocked.database, blocked.statements, activeTabId, blocked.pageSize, true)
             return
           }
           // The statement that was stopped — a selection, not necessarily the whole tab.
@@ -843,9 +891,7 @@ export const useEditorStore = create<EditorState>()(
           setTabs(get().tabs.map((t) =>
             t.id === activeTabId ? { ...t, result: { ...t.result, page: 0, totalCount: null } } : t,
           ))
-          const outcome = await runSingle(get().activeConnectionId!, activeTabId, sql, true, currentSorts(tab.result))
-          const done = get().tabs.find((t) => t.id === activeTabId)
-          if (outcome === 'done' && done) saveQueryHistory(sql, get().activeConnectionId!, done.result.durationMs)
+          await runSingle(get().activeConnectionId!, get().activeDatabase, activeTabId, sql, true, currentSorts(tab.result))
         },
 
         clearResults: () => {
@@ -887,6 +933,48 @@ export const useEditorStore = create<EditorState>()(
         markSaved: () => {
           const { tabs, activeTabId } = get()
           set({ tabs: tabs.map((t) => t.id === activeTabId ? { ...t, originalSql: t.sql } : t) })
+        },
+
+        openApiRequest: (collectionId, request) => {
+          const existing = get().tabs.find((t) => t.kind === 'api' && t.api?.collectionId === collectionId && t.api.requestId === request.id)
+          if (existing) {
+            get().setActiveTab(existing.id)
+            return
+          }
+          const tab: QueryTab = {
+            ...makeQueryTab(0),
+            name: request.name,
+            kind: 'api',
+            api: { collectionId, requestId: request.id, folderId: request.folderId, spec: request.spec, dirty: false },
+          }
+          set({ tabs: [...get().tabs, tab], activeTabId: tab.id })
+        },
+
+        openApiDraft: (collectionId, draft) => {
+          const tab: QueryTab = {
+            ...makeQueryTab(0),
+            name: draft.name,
+            kind: 'api',
+            api: { collectionId, requestId: null, folderId: draft.folderId ?? null, spec: draft.spec, dirty: true },
+          }
+          set({ tabs: [...get().tabs, tab], activeTabId: tab.id })
+        },
+
+        updateApiTab: (tabId, patch) => {
+          const { name, ...apiPatch } = patch
+          set({
+            tabs: get().tabs.map((t) => (t.id === tabId && t.api
+              ? { ...t, ...(name !== undefined ? { name } : {}), api: { ...t.api, ...apiPatch } }
+              : t)),
+          })
+        },
+
+        closeApiCollectionTabs: (collectionId) => {
+          let { tabs, activeTabId } = get()
+          for (const t of tabs.filter((x) => x.api?.collectionId === collectionId)) {
+            ({ tabs, activeTabId } = forceCloseTab(tabs, activeTabId, t.id))
+          }
+          set({ tabs, activeTabId })
         },
 
         pendingClose: null,
@@ -955,6 +1043,8 @@ export const useEditorStore = create<EditorState>()(
         return {
           tabs,
           activeTabId: p?.activeTabId ?? tabs[0]!.id,
+          activeConnectionId: p?.activeConnectionId ?? null,
+          activeDatabase: p?.activeDatabase ?? null,
         }
       },
     },

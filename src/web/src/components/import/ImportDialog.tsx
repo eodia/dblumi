@@ -1,3 +1,4 @@
+import { activeDatabaseOf } from '@/lib/run-statement'
 import { useState, useCallback, useMemo } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -24,7 +25,8 @@ import {
 } from '@/lib/file-parsers'
 import { executeImport, mapColumns, type ImportProgress } from '@/api/data-import'
 import { useCopilotInfo } from '@/api/settings'
-import type { SchemaTable } from '@/api/connections'
+import { schemaQuery, type SchemaTable } from '@/api/connections'
+import { Select } from '@/components/ui/select'
 
 type Step = 'upload' | 'configure' | 'import'
 
@@ -38,6 +40,8 @@ type Props = {
   open: boolean
   onOpenChange: (open: boolean) => void
   connectionId: string
+  /** Database to import into; defaults to the one browsed on the connection. */
+  database?: string | null | undefined
   onComplete?: () => void
 }
 
@@ -55,7 +59,8 @@ const ALL_TYPES: { value: InferredType; label: string }[] = [
 
 const ACCEPTED = '.csv,.txt,.tsv,.json,.xml,.xls,.xlsx'
 
-export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: Props) {
+export function ImportDialog({ open, onOpenChange, connectionId, database: databaseProp, onComplete }: Props) {
+  const database = databaseProp !== undefined ? databaseProp : activeDatabaseOf(connectionId)
   const { t } = useI18n()
   const { data: copilotInfo } = useCopilotInfo()
 
@@ -196,6 +201,7 @@ export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: P
     const result = await executeImport(
       {
         connectionId,
+        database: database ?? undefined,
         tableName,
         createTable: ifExists !== 'append',
         ifExists,
@@ -211,7 +217,7 @@ export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: P
     } else {
       setImportError(result.error ?? t('import.unknownError'))
     }
-  }, [parsed, connectionId, columns, tableName, ifExists, t])
+  }, [parsed, connectionId, database, columns, tableName, ifExists, t])
 
   // ── Column updates ──
 
@@ -225,7 +231,7 @@ export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: P
 
   // ── Schema autocomplete ──
   const qc = useQueryClient()
-  const schemaData = qc.getQueryData<{ tables: SchemaTable[] }>(['schema', connectionId])
+  const schemaData = qc.getQueryData<{ tables: SchemaTable[] }>(schemaQuery(connectionId, database).queryKey)
   const schemaTables = schemaData?.tables ?? []
   const tableNames = useMemo(() => schemaTables.map((t) => t.name), [schemaTables])
   const matchedTable = useMemo(
@@ -341,16 +347,16 @@ export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: P
                   <div className="flex items-center gap-4">
                     <div className="space-y-1">
                       <Label className="text-xs">{t('import.delimiter')}</Label>
-                      <select
+                      <Select
                         value={delimiter}
-                        onChange={(e) => setDelimiter(e.target.value)}
+                        onValueChange={(v) => setDelimiter(v)}
                         className="h-8 rounded-md border border-border-subtle bg-surface px-2 text-xs"
                       >
                         <option value=",">{t('import.delimiterComma')}</option>
                         <option value=";">{t('import.delimiterSemicolon')}</option>
                         <option value={'\t'}>{t('import.delimiterTab')}</option>
                         <option value="|">{t('import.delimiterPipe')}</option>
-                      </select>
+                      </Select>
                     </div>
                     <div className="flex items-center gap-2 mt-4">
                       <Checkbox
@@ -368,15 +374,15 @@ export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: P
                 {(format === 'xls' || format === 'xlsx') && parsed?.sheetNames && parsed.sheetNames.length > 1 && (
                   <div className="space-y-1">
                     <Label className="text-xs">{t('import.sheet')}</Label>
-                    <select
+                    <Select
                       value={sheetIndex}
-                      onChange={(e) => setSheetIndex(Number(e.target.value))}
+                      onValueChange={(v) => setSheetIndex(Number(v))}
                       className="h-8 rounded-md border border-border-subtle bg-surface px-2 text-xs"
                     >
                       {parsed.sheetNames.map((name, i) => (
                         <option key={i} value={i}>{name}</option>
                       ))}
-                    </select>
+                    </Select>
                   </div>
                 )}
               </div>
@@ -407,15 +413,15 @@ export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: P
               </div>
               <div className="space-y-1">
                 <Label className="text-xs">{t('import.ifExists')}</Label>
-                <select
+                <Select
                   value={ifExists}
-                  onChange={(e) => setIfExists(e.target.value as 'error' | 'append' | 'replace')}
+                  onValueChange={(v) => setIfExists(v as 'error' | 'append' | 'replace')}
                   className="h-8 rounded-md border border-border-subtle bg-surface px-2 text-xs"
                 >
                   <option value="error">{t('import.ifExistsError')}</option>
                   <option value="append">{t('import.ifExistsAppend')}</option>
                   <option value="replace">{t('import.ifExistsReplace')}</option>
-                </select>
+                </Select>
               </div>
             </div>
 
@@ -458,15 +464,15 @@ export function ImportDialog({ open, onOpenChange, connectionId, onComplete }: P
                         className="h-7 flex-1"
                         error={col.include && !!matchedTable && !targetColumnSet.has(col.name.toLowerCase())}
                       />
-                      <select
+                      <Select
                         value={col.type}
-                        onChange={(e) => updateColumn(i, { type: e.target.value as InferredType })}
+                        onValueChange={(v) => updateColumn(i, { type: v as InferredType })}
                         className="h-7 rounded-md border border-border-subtle bg-surface px-1.5 text-xs font-mono"
                       >
                         {ALL_TYPES.map((t) => (
                           <option key={t.value} value={t.value}>{t.label}</option>
                         ))}
-                      </select>
+                      </Select>
                     </div>
                   ))}
                 </div>

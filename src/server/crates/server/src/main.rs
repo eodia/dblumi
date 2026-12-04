@@ -103,6 +103,12 @@ fn import_sqlite(config: &Config, path: Option<String>) -> i32 {
 
 #[tokio::main]
 async fn main() {
+    // SSH_ASKPASS of the SSH tunnels (see dblumi_engine::tunnel): ssh runs this
+    // binary to read a password or a key passphrase, handed over in this variable.
+    if let Some(secret) = std::env::var_os("DBLUMI_ASKPASS_SECRET") {
+        println!("{}", secret.to_string_lossy());
+        std::process::exit(0);
+    }
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         std::process::exit(healthcheck().await);
     }
@@ -141,7 +147,9 @@ async fn main() {
     let base_url = config.base_url.clone();
 
 
-    let app = dblumi_server::router(AppState::new(config, db));
+    let state = AppState::new(config, db);
+    let tasks_worker = dblumi_tasks::start(state.clone());
+    let app = dblumi_server::router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap_or_else(|e| {
         log::error!("Fatal startup error: cannot listen on {addr}: {e}");
@@ -152,6 +160,7 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server");
+    tasks_worker.stop().await;
     dblumi_engine::release_all().await;
 }
 

@@ -12,6 +12,7 @@
 
 mod params;
 mod pool;
+mod structure;
 pub mod text;
 mod tls;
 
@@ -23,7 +24,7 @@ use dblumi_driver::executor::{inject_limit, leaves_session_clean};
 use dblumi_driver::schema::{group_by_table, merge_foreign_keys, merge_indexes};
 use dblumi_driver::value::{js_num, js_string, js_to_number, js_truthy};
 use dblumi_driver::{
-    async_trait, dump, quote_ident, BatchHooks, BatchOptions, ConnectContext, DbDriver, DbSchema, Driver, DriverError,
+    async_trait, dump, quote_ident, quote_table, BatchHooks, BatchOptions, ConnectContext, DbDriver, DbSchema, Driver, DriverError,
     DriverPool, DriverResult, ExecutionResult, PoolOptions, Row, RunOptions, Session, Statement,
 };
 use serde_json::{json, Value};
@@ -66,34 +67,54 @@ fn field(r: &Row, key: &str) -> Value {
     r.get(key).cloned().unwrap_or(Value::Null)
 }
 
-const SCHEMA_COLUMNS: &str = r#"
-      SELECT
-        c.table_name,
-        c.column_name,
-        c.data_type,
-        c.is_nullable,
-        t.table_type,
-        CASE WHEN pk.column_name IS NOT NULL THEN true ELSE false END AS is_primary_key,
-        -- format('%I.%I') quotes the name: a bare 'public.' || name cast lowercases
-        -- it, and one mixed-case table used to fail the whole schema fetch.
-        obj_description(format('%I.%I', c.table_schema, c.table_name)::regclass, 'pg_class') AS table_comment
-      FROM information_schema.columns c
-      JOIN information_schema.tables t
-        ON t.table_name = c.table_name AND t.table_schema = c.table_schema
-      LEFT JOIN (
-        SELECT ku.table_name, ku.column_name
-        FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage ku
-          ON tc.constraint_name = ku.constraint_name AND tc.table_schema = ku.table_schema
-        WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = 'public'
-      ) pk ON pk.table_name = c.table_name AND pk.column_name = c.column_name
-      WHERE c.table_schema = 'public' AND t.table_type IN ('BASE TABLE', 'VIEW')
-      ORDER BY t.table_type, c.table_name, c.ordinal_position
-    "#;
+/// The schemas the browser lists: every one but PostgreSQL's own.
+macro_rules! user_schemas {
+    ($n:literal) => {
+        concat!(
+            $n, ".nspname NOT IN ('pg_catalog', 'information_schema') AND ",
+            $n, ".nspname NOT LIKE 'pg\\_toast%' AND ",
+            $n, ".nspname NOT LIKE 'pg\\_temp%'"
+        )
+    };
+}
 
-const SCHEMA_FUNCTIONS: &str = r#"
-      SELECT
-        p.proname AS name,
+/// `public` items keep a bare name, the others are `schema.name` (like `dbo`
+/// on SQL Server); [`quote_table`](dblumi_driver::quote_table) splits it back.
+macro_rules! display_name {
+    ($n:literal, $rel:literal) => {
+        concat!("CASE WHEN ", $n, ".nspname = 'public' THEN ", $rel, " ELSE ", $n, ".nspname || '.' || ", $rel, " END")
+    };
+}
+
+// pg_catalog rather than information_schema: the latter is slow on catalogs
+// with many schemas, and misses materialized views.
+const SCHEMA_COLUMNS: &str = concat!(
+    "SELECT ",
+    display_name!("n", "c.relname"),
+    " AS table_name,
+        n.nspname AS table_schema,
+        a.attname AS column_name,
+        format_type(a.atttypid, NULL) AS data_type,
+        CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
+        CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'BASE TABLE' END AS table_type,
+        EXISTS (
+          SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)
+        ) AS is_primary_key,
+        obj_description(c.oid, 'pg_class') AS table_comment
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') AND ",
+    user_schemas!("n"),
+    "
+      ORDER BY table_type, table_name, a.attnum"
+);
+
+const SCHEMA_FUNCTIONS: &str = concat!(
+    "SELECT ",
+    display_name!("n", "p.proname"),
+    " AS name,
+        n.nspname AS schema,
         CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END AS kind,
         pg_get_function_result(p.oid) AS return_type,
         pg_get_function_identity_arguments(p.oid) AS arguments,
@@ -101,14 +122,16 @@ const SCHEMA_FUNCTIONS: &str = r#"
       FROM pg_proc p
       JOIN pg_namespace n ON n.oid = p.pronamespace
       JOIN pg_language l ON l.oid = p.prolang
-      WHERE n.nspname = 'public'
-        AND p.prokind IN ('f', 'p')
-      ORDER BY p.prokind, p.proname
-    "#;
+      WHERE p.prokind IN ('f', 'p') AND ",
+    user_schemas!("n"),
+    "
+      ORDER BY p.prokind, name"
+);
 
-const SCHEMA_INDEXES: &str = r#"
-      SELECT
-        t.relname AS table_name,
+const SCHEMA_INDEXES: &str = concat!(
+    "SELECT ",
+    display_name!("n", "t.relname"),
+    " AS table_name,
         i.relname AS index_name,
         ix.indisunique AS is_unique,
         a.attname AS column_name
@@ -117,34 +140,44 @@ const SCHEMA_INDEXES: &str = r#"
       JOIN pg_class i ON i.oid = ix.indexrelid
       JOIN pg_namespace n ON n.oid = t.relnamespace
       JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)
-      WHERE n.nspname = 'public' AND t.relkind = 'r' AND NOT ix.indisprimary
-      ORDER BY t.relname, i.relname, array_position(ix.indkey, a.attnum)
-    "#;
+      WHERE t.relkind IN ('r', 'p', 'm') AND NOT ix.indisprimary AND ",
+    user_schemas!("n"),
+    "
+      ORDER BY table_name, i.relname, array_position(ix.indkey, a.attnum)"
+);
 
-const SCHEMA_FOREIGN_KEYS: &str = r#"
-      SELECT
-        tc.table_name,
-        tc.constraint_name,
-        kcu.column_name,
-        ccu.table_schema  AS referenced_schema,
-        ccu.table_name    AS referenced_table,
-        ccu.column_name   AS referenced_column,
-        rc.delete_rule    AS on_delete,
-        rc.update_rule    AS on_update
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-      JOIN information_schema.referential_constraints rc
-        ON tc.constraint_name = rc.constraint_name AND tc.table_schema = rc.constraint_schema
-      JOIN information_schema.constraint_column_usage ccu
-        ON rc.unique_constraint_name = ccu.constraint_name AND rc.unique_constraint_schema = ccu.table_schema
-      WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = 'public'
-      ORDER BY tc.table_name, tc.constraint_name, kcu.ordinal_position
-    "#;
+const SCHEMA_FOREIGN_KEYS: &str = concat!(
+    "SELECT ",
+    display_name!("n", "t.relname"),
+    " AS table_name,
+        con.conname AS constraint_name,
+        a.attname AS column_name,
+        rn.nspname AS referenced_schema,
+        rt.relname AS referenced_table,
+        ra.attname AS referenced_column,
+        CASE con.confdeltype WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL'
+          WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END AS on_delete,
+        CASE con.confupdtype WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL'
+          WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END AS on_update
+      FROM pg_constraint con
+      JOIN pg_class t ON t.oid = con.conrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      JOIN pg_class rt ON rt.oid = con.confrelid
+      JOIN pg_namespace rn ON rn.oid = rt.relnamespace
+      CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, refattnum, ord)
+      JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+      JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.refattnum
+      WHERE con.contype = 'f' AND ",
+    user_schemas!("n"),
+    "
+      ORDER BY table_name, con.conname, k.ord"
+);
 
-const FUNCTION_INFO: &str = r#"
-          SELECT
-            p.proname AS name,
+const FUNCTION_INFO: &str = concat!(
+    "SELECT ",
+    display_name!("n", "p.proname"),
+    " AS name,
+            n.nspname AS schema,
             CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE 'function' END AS kind,
             pg_get_function_result(p.oid) AS return_type,
             pg_get_function_identity_arguments(p.oid) AS arguments,
@@ -153,9 +186,14 @@ const FUNCTION_INFO: &str = r#"
           FROM pg_proc p
           JOIN pg_namespace n ON n.oid = p.pronamespace
           JOIN pg_language l ON l.oid = p.prolang
-          WHERE n.nspname = 'public' AND p.proname = $1
-          LIMIT 1
-        "#;
+          WHERE n.nspname = $1 AND p.proname = $2
+          LIMIT 1"
+);
+
+/// `schema.name` ? (`schema`, `name`); a bare name is in `public`.
+pub fn split_name(name: &str) -> (&str, &str) {
+    name.split_once('.').unwrap_or(("public", name))
+}
 
 const DATABASES: &str = r#"
           SELECT datname AS name FROM pg_database
@@ -174,14 +212,14 @@ const STATS: &str = r#"
 
 const DUMP_COLUMNS: &str = "SELECT column_name, data_type, is_nullable, column_default, character_maximum_length
        FROM information_schema.columns
-       WHERE table_schema = 'public' AND table_name = $1
+       WHERE table_schema = $1 AND table_name = $2
        ORDER BY ordinal_position";
 
 const DUMP_PRIMARY_KEY: &str = "SELECT kcu.column_name
        FROM information_schema.table_constraints tc
        JOIN information_schema.key_column_usage kcu
          ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-       WHERE tc.table_schema = 'public' AND tc.table_name = $1 AND tc.constraint_type = 'PRIMARY KEY'
+       WHERE tc.table_schema = $1 AND tc.table_name = $2 AND tc.constraint_type = 'PRIMARY KEY'
        ORDER BY kcu.ordinal_position";
 
 /// The IN parameters of `pg_get_function_identity_arguments` (connections.ts).
@@ -207,8 +245,10 @@ pub fn function_params(args: &str) -> Vec<Value> {
 /// `dumpPg` on one client.
 async fn dump_on(client: &PgClient, table: &str, include_data: bool) -> DriverResult<String> {
     let q = |name: &str| quote_ident(KIND, name);
-    let col_res = client.query_params(DUMP_COLUMNS, &[json!(table)]).await?;
-    let pk_res = client.query_params(DUMP_PRIMARY_KEY, &[json!(table)]).await?;
+    let (schema, bare) = split_name(table);
+    let col_res = client.query_params(DUMP_COLUMNS, &[json!(schema), json!(bare)]).await?;
+    let pk_res = client.query_params(DUMP_PRIMARY_KEY, &[json!(schema), json!(bare)]).await?;
+    let qualified = quote_table(KIND, table);
     let mut pk_cols: Vec<String> = Vec::new();
     for r in &pk_res.rows {
         let name = js_string(&field(r, "column_name"));
@@ -239,9 +279,9 @@ async fn dump_on(client: &PgClient, table: &str, include_data: bool) -> DriverRe
         col_defs.push(format!("  PRIMARY KEY ({})", pk_cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ")));
     }
     let mut result =
-        format!("-- Table: {}\nCREATE TABLE {} (\n{}\n);\n", dump::comment_safe(table), q(table), col_defs.join(",\n"));
+        format!("-- Table: {}\nCREATE TABLE {} (\n{}\n);\n", dump::comment_safe(table), qualified, col_defs.join(",\n"));
     if include_data {
-        let data = client.query(&format!("SELECT * FROM {}", q(table))).await?;
+        let data = client.query(&format!("SELECT * FROM {qualified}")).await?;
         if !data.rows.is_empty() {
             let cols: Vec<&String> = data.fields.iter().map(|(n, _)| n).collect();
             let col_list = cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
@@ -251,7 +291,7 @@ async fn dump_on(client: &PgClient, table: &str, include_data: bool) -> DriverRe
                     .map(|c| dump::escape_value(row.get(c.as_str()).unwrap_or(&Value::Null), KIND))
                     .collect::<Vec<_>>()
                     .join(", ");
-                result.push_str(&format!("INSERT INTO {} ({col_list}) VALUES ({vals});\n", q(table)));
+                result.push_str(&format!("INSERT INTO {qualified} ({col_list}) VALUES ({vals});\n"));
             }
         }
     }
@@ -270,7 +310,8 @@ async fn schema_on(c: &PgClient) -> DriverResult<DbSchema> {
 }
 
 async fn function_on(c: &PgClient, name: &str) -> DriverResult<Option<Value>> {
-    let out = c.query_params(FUNCTION_INFO, &[json!(name)]).await?;
+    let (schema, bare) = split_name(name);
+    let out = c.query_params(FUNCTION_INFO, &[json!(schema), json!(bare)]).await?;
     let Some(mut function) = out.rows.into_iter().next() else { return Ok(None) };
     let args = match function.get("arguments") {
         Some(Value::String(s)) => s.clone(),
@@ -345,13 +386,22 @@ impl DriverPool for PgPool {
         Ok(())
     }
 
-    /// `getPgSchema` (schema `public`).
+    /// `getPgSchema`, every user schema of the database.
     async fn schema(&self, _target: Option<&str>) -> DriverResult<DbSchema> {
         on_client!(self, |c| schema_on(&c).await)
     }
 
     async fn function_info(&self, name: &str) -> DriverResult<Option<Value>> {
         on_client!(self, |c| function_on(&c, name).await)
+    }
+
+    async fn table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        _target: Option<&str>,
+    ) -> DriverResult<dblumi_driver::structure::TableStructure> {
+        on_client!(self, |c| structure::table_structure(&c, schema, table).await)
     }
 
     async fn list_databases(&self, _target: Option<&str>) -> DriverResult<Vec<String>> {
@@ -365,6 +415,33 @@ impl DriverPool for PgPool {
     async fn create_database(&self, name: &str) -> DriverResult<()> {
         let sql = format!("CREATE DATABASE {}", quote_ident(KIND, name));
         on_client!(self, |c| c.query(&sql).await.map(|_| ()))
+    }
+
+    /// The sessions still open on the database would block the drop: they are
+    /// ended first (those the role may end), `WITH (FORCE)` being PG 13+ only.
+    async fn drop_database(&self, name: &str) -> DriverResult<()> {
+        let kill = format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}' AND pid <> pg_backend_pid()",
+            name.replace('\'', "''")
+        );
+        let sql = format!("DROP DATABASE {}", quote_ident(KIND, name));
+        on_client!(self, |c| {
+            let _ = c.query(&kill).await;
+            c.query(&sql).await.map(|_| ())
+        })
+    }
+
+    /// Like the drop, the rename needs the database free of other sessions.
+    async fn rename_database(&self, from: &str, to: &str) -> DriverResult<()> {
+        let kill = format!(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}' AND pid <> pg_backend_pid()",
+            from.replace('\'', "''")
+        );
+        let sql = format!("ALTER DATABASE {} RENAME TO {}", quote_ident(KIND, from), quote_ident(KIND, to));
+        on_client!(self, |c| {
+            let _ = c.query(&kill).await;
+            c.query(&sql).await.map(|_| ())
+        })
     }
 
     async fn stats(&self, _target: Option<&str>) -> DriverResult<Value> {

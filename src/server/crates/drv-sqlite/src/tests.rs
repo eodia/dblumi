@@ -139,3 +139,53 @@ async fn connect_checks_the_path() {
     o.file_path = Some(":memory:".into());
     assert!(DRIVER.connect(&o, &ctx).await.is_ok());
 }
+
+#[tokio::test]
+async fn introspects_the_table_structure() {
+    let pool = SqlitePool::open(":memory:").await.unwrap();
+    for sql in [
+        "CREATE TABLE parent (a INTEGER NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b))",
+        "CREATE TABLE child (id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL DEFAULT 'x', pa INTEGER, pb TEXT, \
+         code TEXT UNIQUE, FOREIGN KEY (pa, pb) REFERENCES parent (a, b) ON DELETE CASCADE)",
+        "CREATE INDEX child_name ON child (name, pa) WHERE pa > 0",
+        "CREATE INDEX child_lower ON child (lower(name))",
+        "CREATE TRIGGER child_audit AFTER INSERT ON child BEGIN UPDATE child SET code = 'n' WHERE id = new.id; END",
+    ] {
+        run(&pool, sql).await.unwrap();
+    }
+
+    let s = pool.table_structure(None, "child", None).await.unwrap();
+    let names: Vec<_> = s.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "name", "pa", "pb", "code"]);
+    assert!(s.columns[0].identity && s.columns[0].primary_key);
+    assert_eq!(s.columns[1].data_type, "VARCHAR(20)");
+    assert!(!s.columns[1].nullable && s.columns[2].nullable);
+    assert_eq!(s.columns[1].default.as_deref(), Some("'x'"));
+    assert_eq!(s.primary_key.as_ref().unwrap().columns, ["id"]);
+
+    let idx = |n: &str| s.indexes.iter().find(|i| i.name == n).unwrap();
+    assert_eq!(idx("child_name").columns, ["name", "pa"]);
+    assert_eq!(idx("child_name").where_clause.as_deref(), Some("pa > 0"));
+    assert!(!idx("child_name").unique && !idx("child_name").constraint);
+    assert!(idx("child_lower").expression);
+    let unique = s.indexes.iter().find(|i| i.columns == ["code"]).unwrap();
+    assert!(unique.unique && unique.constraint);
+
+    assert_eq!(s.foreign_keys.len(), 1);
+    let fk = &s.foreign_keys[0];
+    assert_eq!((fk.columns.clone(), fk.referenced_table.as_str()), (vec!["pa".to_string(), "pb".to_string()], "parent"));
+    assert_eq!(fk.referenced_columns, ["a", "b"]);
+    assert_eq!(fk.on_delete.as_deref(), Some("CASCADE"));
+
+    assert_eq!(s.triggers.len(), 1);
+    let t = &s.triggers[0];
+    assert_eq!((t.name.as_str(), t.timing.as_str(), t.events.clone()), ("child_audit", "AFTER", vec!["INSERT".to_string()]));
+    assert!(t.enabled && t.definition.as_deref().unwrap().contains("UPDATE child"));
+
+    let p = pool.table_structure(None, "parent", None).await.unwrap();
+    assert_eq!(p.primary_key.unwrap().columns, ["a", "b"]);
+    assert!(!p.columns[0].identity);
+
+    let e = pool.table_structure(None, "missing", None).await.unwrap_err();
+    assert_eq!(e.code.as_deref(), Some("NOT_FOUND"));
+}

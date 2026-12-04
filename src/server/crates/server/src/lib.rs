@@ -8,7 +8,7 @@ pub mod web;
 use axum::{
     http::{header, HeaderValue, Method},
     middleware,
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use dblumi_base::AppState;
@@ -27,6 +27,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/forgot-password", post(routes::auth::forgot_password))
         .route("/api/v1/auth/reset-password", post(routes::auth::reset_password))
         .route("/api/v1/auth/ws-token", get(routes::auth::ws_token))
+        .route("/api/v1/me/tokens", get(routes::tokens::list).post(routes::tokens::create))
+        .route("/api/v1/me/tokens/{id}", delete(routes::tokens::revoke))
         .route("/api/v1/settings/auth-providers", get(routes::settings::auth_providers))
         .route("/api/v1/settings/copilot-info", get(routes::settings::copilot_info))
         .merge(dblumi_engine::routes())
@@ -36,7 +38,11 @@ pub fn router(state: AppState) -> Router {
         .merge(dblumi_docs::routes())
         .merge(dblumi_copilot::routes())
         .merge(dblumi_transfer::routes())
-        .merge(dblumi_dbusers::routes());
+        .merge(dblumi_dbusers::routes())
+        .merge(dblumi_compare::routes())
+        .merge(dblumi_tasks::routes())
+        .merge(dblumi_api::routes())
+        .merge(dblumi_mcp::routes());
 
     let production = state.config.production;
     let mut app = api

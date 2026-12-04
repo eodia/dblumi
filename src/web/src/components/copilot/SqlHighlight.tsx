@@ -18,9 +18,9 @@ const SQL_KEYWORDS = new Set([
   'TRIGGER', 'FUNCTION', 'PROCEDURE', 'EXECUTE', 'GRANT', 'REVOKE',
 ])
 
-type Token = { type: 'keyword' | 'string' | 'number' | 'comment' | 'operator' | 'function' | 'text'; value: string }
+export type Token = { type: 'keyword' | 'string' | 'number' | 'comment' | 'operator' | 'function' | 'text'; value: string }
 
-function tokenize(sql: string): Token[] {
+export function tokenize(sql: string): Token[] {
   const tokens: Token[] = []
   let i = 0
 

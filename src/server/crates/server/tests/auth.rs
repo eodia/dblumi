@@ -57,12 +57,15 @@ async fn register_me_logout() {
     let app = app();
     let (user, token) = register(&app, "Alice@Example.com").await;
     assert_eq!(user["email"], "alice@example.com");
-    assert_eq!(user["role"], "admin");
+    assert_eq!(user["isAdmin"], true);
+    assert!(user.get("role").is_none());
     assert_eq!(user["hasPassword"], true);
 
     let (_, second) = register(&app, "bob@example.com").await;
     let (_, me, _) = call(&app, Method::GET, "/api/v1/auth/me", Some(&second), None).await;
-    assert_eq!(me["user"]["role"], "viewer");
+    assert_eq!(me["user"]["isAdmin"], false);
+    assert_eq!(me["user"]["rights"], json!(["create_connections"]));
+    assert_eq!(me["user"]["groups"], json!([{ "id": "grp-all", "name": "Tous", "kind": "all" }]));
 
     let (status, body, _) = call(
         &app,

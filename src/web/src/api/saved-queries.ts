@@ -6,6 +6,8 @@ export type SavedQuery = {
   sql: string
   description?: string
   connectionId?: string
+  /** The database it runs on; none: the connection's own. */
+  database?: string
   folder?: string
   sortOrder?: number
   shared?: boolean
@@ -19,9 +21,9 @@ export type SavedQuery = {
 
 export const savedQueriesApi = {
   list: () => api.get<{ savedQueries: SavedQuery[] }>('/saved-queries'),
-  create: (data: { name: string; sql: string; description?: string; connectionId?: string; folder?: string }) =>
+  create: (data: { name: string; sql: string; description?: string; connectionId?: string; database?: string; folder?: string }) =>
     api.post<{ savedQuery: SavedQuery }>('/saved-queries', data),
-  update: (id: string, data: Partial<{ name: string; sql: string; description: string; folder: string | null; sortOrder: number }>) =>
+  update: (id: string, data: Partial<{ name: string; sql: string; description: string; database: string | null; folder: string | null; sortOrder: number }>) =>
     api.put<{ savedQuery: SavedQuery }>(`/saved-queries/${id}`, data),
   delete: (id: string) => api.del<void>(`/saved-queries/${id}`),
   reorder: (items: { id: string; sortOrder: number }[]) =>
@@ -35,4 +37,9 @@ export const savedQueriesApi = {
     api.put<{ groupIds: string[]; userIds: string[]; collabGroupIds: string[]; collabUserIds: string[] }>(
       `/saved-queries/${id}/shares`, { groupIds, userIds, collabGroupIds, collabUserIds },
     ),
+}
+
+/** Where a saved query runs: its connection and database, if it has a connection. */
+export function savedQueryTarget(q: SavedQuery): { connectionId: string; database: string | null } | undefined {
+  return q.connectionId ? { connectionId: q.connectionId, database: q.database ?? null } : undefined
 }

@@ -3,10 +3,12 @@
 //! HTTP errors and mail — each one compatible with the Node API it replaces.
 
 pub mod ai;
+pub mod api_tokens;
 pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod decide;
 pub mod error;
 pub mod jwt;
 pub mod mailer;

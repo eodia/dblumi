@@ -42,7 +42,7 @@ pub fn require_ai(config: &Config) -> Result<AiSettings, String> {
     }
 }
 
-fn api_error_message(e: ApiError) -> String {
+pub fn api_error_message(e: ApiError) -> String {
     match e {
         ApiError::Problem(_, title) => title,
         ApiError::Internal(msg) => msg,
@@ -75,7 +75,7 @@ async fn resolve_anthropic_key(state: &AppState, user_id: &str, instance_key: &s
 }
 
 /// The provider of the instance, with the key to use for this user.
-async fn provider_for(state: &AppState, user_id: &str, settings: &AiSettings) -> Result<Provider, ApiError> {
+pub async fn provider_for(state: &AppState, user_id: &str, settings: &AiSettings) -> Result<Provider, ApiError> {
     let instance_key = settings.api_key.clone().unwrap_or_default();
     let key = if settings.provider == AiProviderName::Anthropic {
         resolve_anthropic_key(state, user_id, &instance_key).await?
@@ -90,7 +90,7 @@ async fn provider_for(state: &AppState, user_id: &str, settings: &AiSettings) ->
 pub async fn stream_copilot_response(
     state: &AppState,
     user_id: &str,
-    messages: &[(String, String)],
+    messages: &[Value],
     schema: &[SchemaItem],
     functions: &[Row],
     driver: DbDriver,
@@ -155,9 +155,12 @@ pub async fn map_columns_with_ai(
     let provider = provider_for(state, user_id, &settings).await.map_err(api_error_message)?;
     let response_text =
         provider.complete(MAPPING_PROMPT, &[("user".to_string(), user_message)]).await.map_err(|e| e.0)?;
+    parse_json_answer(&response_text)
+}
 
-    // Parse — strip markdown fences if present
-    let cleaned = FENCE_START.replacen(&response_text, 1, "");
+/// A model's JSON answer, parsed once stripped of its markdown fences, if any.
+pub fn parse_json_answer(response_text: &str) -> Result<Value, String> {
+    let cleaned = FENCE_START.replacen(response_text, 1, "");
     let cleaned = FENCE_END.replacen(&cleaned, 1, "");
     json_parse(js_trim(&cleaned)).map_err(|e| e.0)
 }

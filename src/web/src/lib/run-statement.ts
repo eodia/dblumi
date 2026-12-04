@@ -1,6 +1,7 @@
 import { toast } from 'sonner'
 import { readSSE } from '@/api/client'
 import { copyText } from './utils'
+import { useEditorStore } from '@/stores/editor.store'
 
 /**
  * Runs one statement outside of any editor tab (grid edits, sidebar actions),
@@ -8,11 +9,11 @@ import { copyText } from './utils'
  * app after an explicit user action, hence `force`.
  * Resolves to null on success, or to the error message (already shown as a toast).
  */
-export async function runStatement(connectionId: string, sql: string): Promise<string | null> {
+export async function runStatement(connectionId: string, sql: string, database: string | null = activeDatabaseOf(connectionId)): Promise<string | null> {
   let error: string | null = null
   let detail: string | undefined
   try {
-    for await (const { event, data } of readSSE('/query', { connectionId, sql, limit: 1, force: true })) {
+    for await (const { event, data } of readSSE('/query', { connectionId, database: database ?? undefined, sql, limit: 1, force: true, source: 'action' })) {
       if (event === 'error') {
         const d = data as { message?: string; detail?: string }
         error = d.message || 'Query execution failed'
@@ -34,4 +35,10 @@ export async function runStatement(connectionId: string, sql: string): Promise<s
     })
   }
   return error
+}
+
+/** The database the active connection is browsed on, for statements on that connection. */
+export function activeDatabaseOf(connectionId: string | null | undefined): string | null {
+  const { activeConnectionId, activeDatabase } = useEditorStore.getState()
+  return connectionId && connectionId === activeConnectionId ? activeDatabase : null
 }

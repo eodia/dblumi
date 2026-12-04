@@ -52,7 +52,7 @@ async fn start() -> Server {
 }
 
 fn token(user: &str) -> String {
-    jwt::sign(&Config::for_tests().jwt_secret, user, &format!("{user}@example.com"), "editor", Utc::now())
+    jwt::sign(&Config::for_tests().jwt_secret, user, &format!("{user}@example.com"), Utc::now())
 }
 
 async fn connect(server: &Server, user: &str) -> Socket {

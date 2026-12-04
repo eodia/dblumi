@@ -45,8 +45,8 @@ dblumi is a **self-hosted database client** that gives your team a fast, secure,
 **Team Collaboration**
 - Save, organize & share queries in folders
 - Pin frequently used queries
-- Groups with role-based access control (Admin / Editor / Viewer)
-- SSO: GitHub, Google, Keycloak (OIDC)
+- Permissions by group: admin rights, and data access per connection, database, schema or table, with column masking and row filters
+- SSO: Keycloak (OIDC)
 
 **Version History & Timeline**
 - Full version history for every saved query
@@ -85,8 +85,8 @@ curl -o docker-compose.yml https://raw.githubusercontent.com/marcjamain/dblumi/m
 Create a `.env` file (see `.env.example` for all options):
 
 ```env
-JWT_SECRET=your-long-random-secret
-DBLUMI_ENCRYPTION_KEY=another-long-random-secret
+JWT_SECRET=your-long-random-secret-of-32-characters-or-more   # openssl rand -base64 48
+DBLUMI_ENCRYPTION_KEY=64-hex-characters   # openssl rand -hex 32
 ```
 
 Start:
@@ -137,16 +137,12 @@ dblumi/
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `JWT_SECRET` | Yes | Secret for signing JWT tokens |
-| `DBLUMI_ENCRYPTION_KEY` | Yes | Key for encrypting database credentials |
+| `DBLUMI_ENCRYPTION_KEY` | Yes | Key for encrypting database credentials: 64 hex characters (`openssl rand -hex 32`) |
 | `DATABASE_PATH` | No | SQLite database path (default: `./data/dblumi.db`) |
 | `DATABASE_URL` | No | A PostgreSQL 16+ catalog instead of the SQLite file (`postgres://…`); see `docker-compose.postgres.yml` |
 | `SQLITE_ALLOWED_DIR` | No | When set, SQLite connections may only open files inside this directory (dblumi's own database is always refused) |
 | `BASE_URL` | No | Public URL (default: `http://localhost:3000`) |
-| `GITHUB_CLIENT_ID` | No | GitHub OAuth client ID |
-| `GITHUB_CLIENT_SECRET` | No | GitHub OAuth client secret |
-| `GOOGLE_CLIENT_ID` | No | Google OAuth client ID |
-| `GOOGLE_CLIENT_SECRET` | No | Google OAuth client secret |
-| `KEYCLOAK_ISSUER` | No | Keycloak issuer URL |
+| `KEYCLOAK_ISSUER` | No | Keycloak realm URL (`https://keycloak.example.com/realms/<realm>`) |
 | `KEYCLOAK_CLIENT_ID` | No | Keycloak client ID |
 | `KEYCLOAK_CLIENT_SECRET` | No | Keycloak client secret |
 | `SMTP_HOST` | No | SMTP server for password reset emails |

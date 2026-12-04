@@ -119,8 +119,10 @@ impl Provider {
     }
 
     /// The request body, with the parameters of copilot.service.ts.
-    fn body(&self, system: &str, messages: &[(String, String)], max_tokens: u32, stream: bool) -> Value {
-        let msgs: Vec<Value> = messages.iter().map(|(role, content)| json!({ "role": role, "content": content })).collect();
+    /// `messages`: `{ role, content }`, the content a text or Anthropic's blocks (`text`, `image`).
+    fn body(&self, system: &str, messages: &[Value], max_tokens: u32, stream: bool) -> Value {
+        let msgs: Vec<Value> =
+            if self.is_anthropic() { messages.to_vec() } else { messages.iter().map(to_openai_message).collect() };
         if self.is_anthropic() {
             let mut b = json!({ "model": self.model, "max_tokens": max_tokens, "system": system, "messages": msgs });
             if stream {
@@ -198,7 +200,7 @@ impl Provider {
     pub async fn stream(
         &self,
         system: &str,
-        messages: &[(String, String)],
+        messages: &[Value],
         on_text: &mut (dyn FnMut(String) + Send),
     ) -> AiResult<()> {
         let body = self.body(system, messages, 4096, true);
@@ -211,7 +213,19 @@ impl Provider {
 
     /// A non-streamed answer (`max_tokens: 2048`): its text, `'[]'` when empty.
     pub async fn complete(&self, system: &str, messages: &[(String, String)]) -> AiResult<String> {
-        let body = self.body(system, messages, 2048, false);
+        self.complete_with_max_tokens(system, messages, 2048).await
+    }
+
+    /// [`Provider::complete`] with a larger answer allowed (generated data).
+    pub async fn complete_with_max_tokens(
+        &self,
+        system: &str,
+        messages: &[(String, String)],
+        max_tokens: u32,
+    ) -> AiResult<String> {
+        let messages: Vec<Value> =
+            messages.iter().map(|(role, content)| json!({ "role": role, "content": content })).collect();
+        let body = self.body(system, &messages, max_tokens, false);
         let response = self.post(&body, false).await?;
         let res = read_json_response(response).await?;
         let res = Some(&res);
@@ -238,6 +252,30 @@ impl Provider {
             Some(_) => Err(AiError("responseText.replace is not a function".into())),
         }
     }
+}
+
+/// A message of Anthropic's shape, as chat completions take it: its texts joined, or
+/// text and `image_url` parts when it holds an image.
+fn to_openai_message(m: &Value) -> Value {
+    let Some(Value::Array(blocks)) = m.get("content") else { return m.clone() };
+    let mut parts = Vec::new();
+    for b in blocks {
+        match b.get("type").and_then(Value::as_str) {
+            Some("text") => parts.push(json!({ "type": "text", "text": b.get("text") })),
+            Some("image") => {
+                let media = b.pointer("/source/media_type").and_then(Value::as_str).unwrap_or("image/png");
+                let data = b.pointer("/source/data").and_then(Value::as_str).unwrap_or("");
+                parts.push(json!({ "type": "image_url", "image_url": { "url": format!("data:{media};base64,{data}") } }));
+            }
+            _ => {}
+        }
+    }
+    let content = if parts.iter().any(|p| p["type"] == "image_url") {
+        Value::Array(parts)
+    } else {
+        Value::String(parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n\n"))
+    };
+    json!({ "role": m.get("role"), "content": content })
 }
 
 fn should_retry(response: &Response) -> bool {

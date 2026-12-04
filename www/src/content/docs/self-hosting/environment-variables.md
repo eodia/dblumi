@@ -6,9 +6,18 @@ title: Environment variables
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `JWT_SECRET` | Yes | — | Secret key for signing JWT tokens. Use a long random string. |
+| `JWT_SECRET` | Yes | — | Signs the session tokens: 32 characters at least (`openssl rand -base64 48`). Changing it signs everyone out |
+| `DBLUMI_ENCRYPTION_KEY` | Yes | — | Encrypts the connection passwords: 64 hex characters (`openssl rand -hex 32`). Keep it: without it, the saved passwords are lost |
+| `BASE_URL` | No | `http://localhost:3000` | The public address of dblumi, as users type it: links in emails and the Keycloak return address |
 | `PORT` | No | `3000` | Port the server listens on |
-| `DATA_DIR` | No | `./data` | Directory for the SQLite database and encrypted credentials |
+| `LOG_LEVEL` | No | `info` | `fatal`, `error`, `warn`, `info`, `debug` or `trace` |
+| `SQLITE_ALLOWED_DIR` | No | — | When set, SQLite connections only open files inside this directory. dblumi's own database is always refused |
+| `DBLUMI_SSH_BIN` | No | `ssh` | The OpenSSH client used for [SSH tunnels](/dblumi/guides/first-connection/#ssh-tunnel). Set a full path when `ssh` is not on the `PATH`. The Docker image ships it |
+| `NODE_ENV` | No | — | `production` (set by the Docker image) turns off the CORS allowance for the Vite dev server |
+| `DBLUMI_PUBLIC_DIR` | No | `src/web/dist` | The built web client (`/app/public` in the Docker image) |
+| `QUERY_HISTORY_LIMIT` | No | `5000` | Query history entries kept per user (the oldest go first). `0` turns the recording off |
+
+The Docker image keeps its data in the `/data` volume: `DATABASE_PATH=/data/dblumi.db`.
 
 ## Catalog database
 
@@ -29,14 +38,12 @@ dblumi keeps its own data (users, connections, saved queries…) in a SQLite fil
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `GITHUB_CLIENT_ID` | No | GitHub OAuth app client ID |
-| `GITHUB_CLIENT_SECRET` | No | GitHub OAuth app client secret |
-| `GOOGLE_CLIENT_ID` | No | Google OAuth client ID |
-| `GOOGLE_CLIENT_SECRET` | No | Google OAuth client secret |
-| `KEYCLOAK_URL` | No | Keycloak base URL |
-| `KEYCLOAK_REALM` | No | Keycloak realm |
-| `KEYCLOAK_CLIENT_ID` | No | Keycloak client ID |
-| `KEYCLOAK_CLIENT_SECRET` | No | Keycloak client secret |
+| `KEYCLOAK_ISSUER` | No | The realm's address: `https://keycloak.example.com/realms/<realm>` (with `/auth` before `/realms` on Keycloak 16 and older) |
+| `KEYCLOAK_CLIENT_ID` | No | The client ID |
+| `KEYCLOAK_CLIENT_SECRET` | No | The client secret |
+| `OIDC_GROUPS_CLAIM` | No | Name of the claim holding the user's groups (e.g. `groups`). Each sign-in replaces the user's custom groups with the dblumi groups of the same names. Unset: memberships are left alone. See [Groups from the identity provider](/dblumi/self-hosting/auth-sso/#groups-from-the-identity-provider) |
+
+Keycloak sign-in shows once the three are set. See [Auth & SSO](/dblumi/self-hosting/auth-sso/#keycloak-oidc).
 
 ## AI Copilot
 
@@ -52,6 +59,13 @@ dblumi keeps its own data (users, connections, saved queries…) in a SQLite fil
 | `OPENAI_API_KEY` | No | — | Fallback for `AI_API_KEY`; alone, selects `openai` |
 
 `OLLAMA_*`, `AZURE_OPENAI_*`, `MISTRAL_API_KEY` and the `*_MODEL` variables are no longer read since v0.2.4 — see [AI Copilot › Migrating from v0.2.3](/dblumi/features/ai-copilot/#migrating-from-v023).
+
+## Scheduled tasks
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `BACKUP_DIR` | `backups` next to `DATABASE_PATH` (`/data/backups` in the Docker image) | Where [scheduled backups](/dblumi/features/scheduled-tasks/) are written. Keep it on a volume |
+| `TASKS_WORKER` | `true` | `false` keeps this process from running the scheduled tasks (the API still manages them). With several replicas, each due task runs once anyway |
 
 ## SMTP (password reset)
 

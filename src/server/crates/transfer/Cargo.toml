@@ -18,6 +18,8 @@ uuid = { workspace = true }
 log = { workspace = true }
 dblumi_engine = { workspace = true }
 regex = { workspace = true }
+dblumi_copilot = { workspace = true }
+rand = { workspace = true }
 
 
 [dev-dependencies]

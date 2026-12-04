@@ -2,6 +2,7 @@ import { useEditorStore, type TabResult } from '@/stores/editor.store'
 import { useI18n } from '@/i18n'
 import { Loader2, CheckCircle2, AlertCircle, Circle } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { Tip } from '@/components/ui/tooltip'
 
 function StatusIcon({ status }: { status: TabResult['status'] }) {
   if (status === 'running') return <Loader2 className="h-3 w-3 animate-spin text-primary" />
@@ -42,8 +43,7 @@ export function ResultsPanelTabs({ variant = 'bar' }: Props) {
       {tab.panels.map((panel, i) => {
         const isActive = i === tab.activePanelIndex
         return (
-          <button
-            key={i}
+          <Tip key={i} label={panel.executedSql ?? undefined}><button
             type="button"
             onClick={() => setActivePanel(i)}
             className={cn(
@@ -52,13 +52,12 @@ export function ResultsPanelTabs({ variant = 'bar' }: Props) {
                 ? 'bg-background border-border text-foreground'
                 : 'bg-transparent border-transparent text-text-muted hover:text-foreground hover:bg-surface-overlay',
             )}
-            title={panel.executedSql ?? undefined}
           >
             <StatusIcon status={panel.status} />
             <span className="font-medium tabular-nums">
               {t('results.statement', { n: i + 1 })}
             </span>
-          </button>
+          </button></Tip>
         )
       })}
     </div>

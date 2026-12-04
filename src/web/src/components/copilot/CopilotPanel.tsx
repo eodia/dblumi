@@ -1,15 +1,30 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { toast } from 'sonner'
 import { settingsApi } from '@/api/settings'
-import { Bot, Send, Copy, Play, Loader2, X, Sparkles, RefreshCw, Trash2 } from 'lucide-react'
+import { connectionsApi } from '@/api/connections'
+import { ArrowUp, Bot, Copy, History, Play, X, Sparkles, RefreshCw, Square, SquarePen } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { cn, copyText } from '@/lib/utils'
 import { useEditorStore } from '@/stores/editor.store'
-import { useCopilotStore, setCopilotMessages, clearCopilotConversation, clearPendingExplain } from '@/stores/copilot.store'
-import { streamCopilot, type CopilotContext } from '@/api/copilot'
+import {
+  useCopilotStore,
+  setCopilotMessages,
+  clearCopilotConversation,
+  clearPendingExplain,
+  setCopilotConversationId,
+  openCopilotConversation,
+} from '@/stores/copilot.store'
+import { streamCopilot, copilotConversationsApi, type CopilotContext } from '@/api/copilot'
+import { fromStored, type ConversationSummary } from '@/lib/copilot-history'
+import { CopilotHistory } from './CopilotHistory'
 import type { CopilotMessage } from '@/stores/copilot.store'
 import { SqlHighlight } from './SqlHighlight'
 import { useI18n, type TranslationKey } from '@/i18n'
+import { speakReply, stopSpeaking } from '@/lib/voice'
+import { AttachButton, AttachmentChips, useAttachments } from './attachments'
+import { VoiceButton } from './VoiceButton'
+import { Tip } from '@/components/ui/tooltip'
 
 const emptyMessages: CopilotMessage[] = []
 
@@ -72,7 +87,7 @@ function renderMarkdown(text: string): React.ReactNode {
 }
 
 // ── Full message renderer with SQL syntax highlighting ──
-function MessageContent({ content, onInsertSql, t }: { content: string; onInsertSql: (sql: string) => void; t: (key: TranslationKey, replacements?: Record<string, string | number>) => string }) {
+export function MessageContent({ content, onInsertSql, t }: { content: string; onInsertSql: (sql: string) => void; t: (key: TranslationKey, replacements?: Record<string, string | number>) => string }) {
   const parts = content.split(/(```[\s\S]*?```)/g)
 
   return (
@@ -88,15 +103,15 @@ function MessageContent({ content, onInsertSql, t }: { content: string; onInsert
               <div className="flex items-center justify-between px-3 py-1.5 border-b border-border-subtle bg-surface">
                 <span className="text-[10px] font-mono text-text-muted uppercase tracking-wide">{lang}</span>
                 <div className="flex items-center gap-1">
-                  <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px] gap-1" title={t('copilot.copySql')}
+                  <Tip label={t('copilot.copySql')}><Button aria-label={t('copilot.copySql')} variant="ghost" size="sm" className="h-5 px-1.5 text-[10px] gap-1"
                     onClick={() => copyText(sql)}>
                     <Copy className="h-3 w-3" />
-                  </Button>
-                  <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px] gap-1 text-primary" title={t('copilot.insertToEditor')}
+                  </Button></Tip>
+                  <Tip label={t('copilot.insertToEditor')}><Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px] gap-1 text-primary"
                     onClick={() => onInsertSql(sql)}>
                     <Play className="h-3 w-3" />
                     {t('copilot.insert')}
-                  </Button>
+                  </Button></Tip>
                 </div>
               </div>
               <pre className="px-3 py-2 overflow-x-auto whitespace-pre-wrap">
@@ -123,8 +138,10 @@ function MessageContent({ content, onInsertSql, t }: { content: string; onInsert
 
 export function CopilotPanel({ onClose }: { onClose: () => void }) {
   const { t } = useI18n()
-  const { activeConnectionId, setSql, tabs, activeTabId } = useEditorStore()
+  const { activeConnectionId, setSql, tabs, activeTabId, setActiveConnection } = useEditorStore()
   const activeTab = tabs.find((t) => t.id === activeTabId)
+  const qc = useQueryClient()
+  const [showHistory, setShowHistory] = useState(false)
 
   const { data: copilotInfo } = useQuery({
     queryKey: ['copilot-info'],
@@ -135,6 +152,7 @@ export function CopilotPanel({ onClose }: { onClose: () => void }) {
   const connId = activeConnectionId ?? ''
   const messages = useCopilotStore((s) => s.conversations[connId] ?? emptyMessages)
   const pendingExplain = useCopilotStore((s) => s.pendingExplain)
+  const conversationId = useCopilotStore((s) => s.conversationIds[connId] ?? null)
 
   const setMessages = useCallback(
     (msgs: CopilotMessage[] | ((prev: CopilotMessage[]) => CopilotMessage[])) => {
@@ -151,6 +169,10 @@ export function CopilotPanel({ onClose }: { onClose: () => void }) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const typingTimerRef = useRef<number | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const attachments = useAttachments()
+
+  useEffect(() => () => { abortRef.current?.abort(); stopSpeaking() }, [])
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
@@ -193,19 +215,31 @@ export function CopilotPanel({ onClose }: { onClose: () => void }) {
   }, [activeTab, setSql])
 
   const buildContext = useCallback((): CopilotContext | undefined => {
-    if (!activeTab) return undefined
+    if (!activeTab || activeTab.kind === 'api') return undefined
     return { tabKind: activeTab.kind, tabName: activeTab.name, sql: activeTab.sql }
   }, [activeTab])
 
-  const streamResponse = useCallback(async (messagesToSend: CopilotMessage[]) => {
+  const streamResponse = useCallback(async (messagesToSend: CopilotMessage[], regenerate = false) => {
     if (!activeConnectionId) return
+    const connectionId = activeConnectionId
     setIsStreaming(true)
     setMessages([...messagesToSend, { role: 'assistant', content: '' }])
+    const controller = new AbortController()
+    abortRef.current = controller
+    let fullText = ''
+    const savedId = useCopilotStore.getState().conversationIds[connectionId] ?? null
 
     try {
-      let fullText = ''
-      for await (const chunk of streamCopilot(activeConnectionId, messagesToSend, buildContext())) {
-        if (chunk.type === 'text') {
+      const chunks = streamCopilot(connectionId, messagesToSend, {
+        context: buildContext(),
+        conversationId: savedId,
+        regenerate,
+        signal: controller.signal,
+      })
+      for await (const chunk of chunks) {
+        if (chunk.type === 'conversation') {
+          setCopilotConversationId(connectionId, chunk.id)
+        } else if (chunk.type === 'text') {
           fullText += chunk.text
           setMessages((prev) => {
             const updated = [...prev]
@@ -221,15 +255,52 @@ export function CopilotPanel({ onClose }: { onClose: () => void }) {
         }
       }
     } catch {
-      setMessages((prev) => {
-        const updated = [...prev]
-        updated[updated.length - 1] = { role: 'assistant', content: `**Error:** ${t('copilot.errorContact')}` }
-        return updated
-      })
+      if (!controller.signal.aborted) {
+        setMessages((prev) => {
+          const updated = [...prev]
+          updated[updated.length - 1] = { role: 'assistant', content: `**Error:** ${t('copilot.errorContact')}` }
+          return updated
+        })
+      }
     } finally {
+      abortRef.current = null
       setIsStreaming(false)
+      // Stopped before a word: no empty answer is left in the conversation.
+      if (controller.signal.aborted && !fullText) setMessages((prev) => prev.slice(0, -1))
+      if (!controller.signal.aborted) speakReply(fullText)
+      void qc.invalidateQueries({ queryKey: ['copilot-conversations'] })
     }
-  }, [activeConnectionId, buildContext, setMessages, t])
+  }, [activeConnectionId, buildContext, setMessages, t, qc])
+
+  const openConversation = useCallback(async (summary: ConversationSummary) => {
+    if (!activeConnectionId || isStreaming) return
+    try {
+      const { conversation, messages: stored } = await copilotConversationsApi.get(summary.id)
+      let target = activeConnectionId
+      if (conversation.connectionId && conversation.connectionId !== activeConnectionId) {
+        const { connections } = await qc.fetchQuery({ queryKey: ['connections'], queryFn: connectionsApi.list })
+        if (connections.some((c) => c.id === conversation.connectionId)) {
+          target = conversation.connectionId
+          setActiveConnection(target, conversation.database)
+        } else {
+          toast.info(t('copilot.history.unavailable'))
+        }
+      } else if (!conversation.connectionId) {
+        toast.info(t('copilot.history.unavailable'))
+      }
+      openCopilotConversation(target, conversation.id, fromStored(stored))
+      setShowHistory(false)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t('copilot.history.error'))
+    }
+  }, [activeConnectionId, isStreaming, qc, setActiveConnection, t])
+
+  const newConversation = useCallback(() => {
+    if (!activeConnectionId || isStreaming) return
+    clearCopilotConversation(activeConnectionId)
+    setShowHistory(false)
+    inputRef.current?.focus()
+  }, [activeConnectionId, isStreaming])
 
   useEffect(() => {
     if (!pendingExplain || isStreaming || !activeConnectionId) return
@@ -238,19 +309,26 @@ export function CopilotPanel({ onClose }: { onClose: () => void }) {
     streamResponse(msgs)
   }, [pendingExplain, isStreaming, activeConnectionId, streamResponse])
 
-  const handleSubmit = useCallback(async () => {
-    if (!input.trim() || !activeConnectionId || isStreaming) return
-    const userMsg: CopilotMessage = { role: 'user', content: input.trim() }
-    const newMessages = [...messages, userMsg]
+  const handleSubmit = useCallback(async (said?: string) => {
+    const text = (said ?? input).trim()
+    const files = attachments.files
+    if ((!text && files.length === 0) || !activeConnectionId || isStreaming) return
+    stopTyping()
+    const userMsg: CopilotMessage = {
+      role: 'user',
+      content: text,
+      ...(files.length ? { files: files.map(({ name, size, type, data, src }) => ({ name, size, type, data, src })) } : {}),
+    }
+    attachments.clear()
     setInput('')
-    await streamResponse(newMessages)
-  }, [input, activeConnectionId, isStreaming, messages, streamResponse])
+    await streamResponse([...messages, userMsg])
+  }, [input, attachments, activeConnectionId, isStreaming, messages, streamResponse, stopTyping])
 
   const handleRegenerate = useCallback(async () => {
     if (isStreaming || messages.length < 2) return
     // Remove last assistant message, keep everything up to the last user message
     const withoutLastAssistant = messages.slice(0, -1)
-    await streamResponse(withoutLastAssistant)
+    await streamResponse(withoutLastAssistant, true)
   }, [isStreaming, messages, streamResponse])
 
   if (!activeConnectionId) {
@@ -281,17 +359,26 @@ export function CopilotPanel({ onClose }: { onClose: () => void }) {
           )}
         </span>
         <div className="flex-1" />
-        {messages.length > 0 && (
-          <Button variant="ghost" size="sm" className="h-5 w-5 p-0" title={t('copilot.clear')}
-            onClick={() => activeConnectionId && clearCopilotConversation(activeConnectionId)}>
-            <Trash2 className="h-3 w-3" />
-          </Button>
-        )}
+        <Tip label={t('copilot.history.new')}><Button variant="ghost" size="sm" className="h-5 w-5 p-0"
+          aria-label={t('copilot.history.new')} disabled={isStreaming || (messages.length === 0 && !showHistory)}
+          onClick={newConversation}>
+          <SquarePen className="h-3 w-3" />
+        </Button></Tip>
+        <Tip label={t(showHistory ? 'copilot.history.back' : 'copilot.history.open')}><Button variant="ghost" size="sm" className={cn('h-5 w-5 p-0', showHistory && 'bg-primary/15 text-primary')}
+          aria-label={t(showHistory ? 'copilot.history.back' : 'copilot.history.open')} aria-pressed={showHistory}
+          disabled={isStreaming} onClick={() => setShowHistory((v) => !v)}>
+          <History className="h-3 w-3" />
+        </Button></Tip>
         <Button variant="ghost" size="sm" className="h-5 w-5 p-0" onClick={onClose}>
           <X className="h-3 w-3" />
         </Button>
       </div>
 
+      {showHistory ? (
+        <div className="flex-1 min-h-0">
+          <CopilotHistory currentId={conversationId} onOpen={(c) => void openConversation(c)} />
+        </div>
+      ) : (<>
       {/* Messages */}
       <div ref={scrollRef} className="flex-1 overflow-y-auto p-3 space-y-4">
         {messages.length === 0 && (
@@ -336,32 +423,48 @@ export function CopilotPanel({ onClose }: { onClose: () => void }) {
             )}>
               {msg.role === 'assistant' ? (
                 <>
-                  <MessageContent content={msg.content} onInsertSql={handleInsertSql} t={t} />
-                  {isStreaming && i === messages.length - 1 && (
+                  {msg.content
+                    ? <MessageContent content={msg.content} onInsertSql={handleInsertSql} t={t} />
+                    : isStreaming && i === messages.length - 1
+                      ? <span className="text-[13px] text-text-muted animate-pulse">{t('copilot.thinking')}</span>
+                      : null}
+                  {isStreaming && i === messages.length - 1 && msg.content && (
                     <span className="inline-block w-1.5 h-4 bg-primary/60 animate-pulse rounded-sm ml-0.5" />
                   )}
                   {!isStreaming && i === messages.length - 1 && messages.length >= 2 && (
-                    <button
+                    <Tip label={t('copilot.regenerate')}><button
                       onClick={handleRegenerate}
                       className="flex items-center gap-1 mt-1.5 text-[11px] text-text-muted hover:text-foreground transition-colors"
-                      title={t('copilot.regenerate')}
                     >
                       <RefreshCw className="h-3 w-3" />
                       {t('copilot.regenerate')}
-                    </button>
+                    </button></Tip>
                   )}
                 </>
               ) : (
-                <p>{msg.content}</p>
+                <div className="space-y-1.5">
+                  <AttachmentChips files={msg.files ?? []} tone="onPrimary" />
+                  {msg.content ? <p className="whitespace-pre-wrap">{msg.content}</p> : null}
+                </div>
               )}
             </div>
           </div>
         ))}
       </div>
 
-      {/* Input */}
-      <div className="border-t border-border-subtle p-3 flex-shrink-0">
-        <div className="flex items-end gap-2">
+      {/* Input: the words, then the files, the microphone and the arrow. */}
+      <form
+        className="flex-shrink-0 p-3"
+        {...attachments.dropZone}
+        onSubmit={(e) => { e.preventDefault(); void handleSubmit() }}
+      >
+        <div
+          className={cn(
+            'rounded-xl border border-border-subtle bg-surface-overlay transition-colors focus-within:border-primary/50',
+            attachments.dragging && 'border-primary bg-primary/5',
+          )}
+        >
+          <AttachmentChips files={attachments.files} onRemove={attachments.remove} className="px-2.5 pt-2.5" />
           <textarea
             ref={inputRef}
             value={input}
@@ -369,32 +472,50 @@ export function CopilotPanel({ onClose }: { onClose: () => void }) {
               stopTyping()
               setInput(e.target.value)
             }}
+            onPaste={attachments.onPaste}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault()
-                handleSubmit()
+                void handleSubmit()
               }
             }}
-            placeholder={t('copilot.placeholder')}
+            placeholder={attachments.dragging ? t('copilot.files.dropHere') : t('copilot.placeholder')}
             rows={1}
-            className="flex-1 resize-none rounded-md border border-border-subtle bg-surface-overlay px-3 py-2 text-sm placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-ring min-h-[36px] max-h-[120px]"
+            className="block w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm placeholder:text-text-muted focus:outline-none min-h-[36px] max-h-[120px]"
             style={{ height: 'auto', overflow: 'hidden' }}
             onInput={(e) => {
-              const t = e.currentTarget
-              t.style.height = 'auto'
-              t.style.height = `${Math.min(t.scrollHeight, 120)}px`
+              const el = e.currentTarget
+              el.style.height = 'auto'
+              el.style.height = `${Math.min(el.scrollHeight, 120)}px`
             }}
           />
-          <Button
-            size="sm"
-            onClick={handleSubmit}
-            disabled={!input.trim() || isStreaming}
-            className="h-9 w-9 p-0 flex-shrink-0"
-          >
-            {isStreaming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-          </Button>
+          <div className="flex items-center gap-1 px-1.5 pb-1.5">
+            <AttachButton attachments={attachments} disabled={isStreaming} />
+            <div className="flex-1" />
+            <VoiceButton onText={setInput} onSend={(said) => void handleSubmit(said)} disabled={isStreaming} />
+            {isStreaming ? (
+              <Tip label={t('copilot.stop')}><button
+                type="button"
+                onClick={() => abortRef.current?.abort()}
+                aria-label={t('copilot.stop')}
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-foreground text-background transition-transform hover:scale-105"
+              >
+                <Square className="h-2.5 w-2.5 fill-current" />
+              </button></Tip>
+            ) : (
+              <Tip label={t('copilot.send')}><button
+                type="submit"
+                disabled={!input.trim() && attachments.files.length === 0}
+                aria-label={t('copilot.send')}
+                className="flex h-7 w-7 items-center justify-center rounded-full bg-primary text-primary-foreground transition-transform hover:scale-105 disabled:scale-100 disabled:bg-surface-raised disabled:text-text-muted"
+              >
+                <ArrowUp className="h-4 w-4" strokeWidth={2.4} />
+              </button></Tip>
+            )}
+          </div>
         </div>
-      </div>
+      </form>
+      </>)}
     </div>
   )
 }

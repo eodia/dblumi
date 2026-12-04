@@ -1,0 +1,264 @@
+---
+title: REST API
+description: dblumi's /api/v1 REST API — integration tokens (dbl_…), Swagger UI and OpenAPI, endpoint groups, examples in curl, JavaScript and Python, errors, and running API collections from a CI.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Everything the dblumi interface does goes through its **REST API**. A script, a CI pipeline, a reporting tool or your own application call it the same way, with the rights of the user behind the token they send.
+
+| Address | Purpose |
+|---|---|
+| `https://your-dblumi/api/v1/…` | the API itself |
+| `/api/docs` | the interactive **Swagger UI**: browse the endpoints, their schemas, and try them out |
+| `/api/docs/openapi.json` | the **OpenAPI 3.0** specification, to generate a client (TypeScript, Python, Go, Java…) or import it into a tool |
+| `/api/health` | `{ "ok": true }` when the server is up, without authentication |
+
+In the application, **user menu › API and MCP** gathers your integration tokens and the same reference, ready to try.
+
+![Interactive Swagger API documentation](/dblumi/images/feature-swagger.png)
+
+## Authentication
+
+### Integration tokens
+
+For scripts, CI and integrations, use an **integration token**. It starts with `dbl_` and travels in the `Authorization` header:
+
+```bash
+curl https://your-dblumi/api/v1/auth/me \
+  -H "Authorization: Bearer $DBLUMI_TOKEN"
+```
+
+Create it from **user menu › API and MCP**, with:
+
+- a **name**, saying where it is used ("Nightly export", "GitHub Actions");
+- its **surfaces**: **REST API**, **MCP**, or both. A token is only accepted on the surfaces it was created for: an MCP-only token is refused by the REST API (`403`), and vice versa;
+- an **expiry**: 30, 90 or 365 days, or never.
+
+The token is **shown only once**: dblumi keeps only its SHA-256 hash and its first 12 characters, to tell it apart in the list. The list also shows when each token was **last used** (updated at most once a minute); **Revoke** cuts off access at the next call.
+
+:::caution[A token carries your rights]
+A token acts as its owner, nothing more, nothing less: same groups, same connections, same [permissions](/dblumi/features/permissions/), down to column masking and row filters. Store it like a password — in a secret manager or your CI's secrets, never in a repository.
+:::
+
+A token cannot create or revoke tokens (`403`): that takes a signed-in session. Deleting the user deletes their tokens.
+
+Tokens can also be managed through the API, from a session:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/v1/me/tokens` | your tokens: `id`, `name`, `prefix`, `surfaces`, `createdAt`, `lastUsedAt`, `expiresAt`, `expired` |
+| `POST /api/v1/me/tokens` | create one: `{ "name": "CI", "surfaces": ["api"], "expiresDays": 90 }` (`expiresDays` from 1 to 3650, or `null` for never) → `201 { "id", "token" }` |
+| `DELETE /api/v1/me/tokens/{id}` | revoke one → `204` |
+
+### Session token
+
+The interface itself uses a session: `POST /api/v1/auth/login` with `{ "email", "password" }` returns a JWT (`token`) and sets it as an HttpOnly cookie. It also works as `Authorization: Bearer …`, but it expires with the session and is revoked on logout or password change: prefer an integration token for anything automated — it is also the only option for accounts that sign in through SSO and have no password.
+
+:::tip[Trying it out in Swagger UI]
+In `/api/docs`, click **Authorize** and paste a `dbl_…` token (without `Bearer`): every **Try it out** then runs as you.
+:::
+
+## Examples
+
+List your connections:
+
+<Tabs syncKey="lang">
+<TabItem label="curl">
+
+```bash
+curl https://your-dblumi/api/v1/connections \
+  -H "Authorization: Bearer $DBLUMI_TOKEN"
+```
+
+</TabItem>
+<TabItem label="JavaScript">
+
+```js
+const res = await fetch('https://your-dblumi/api/v1/connections', {
+  headers: { Authorization: `Bearer ${process.env.DBLUMI_TOKEN}` },
+})
+if (!res.ok) throw new Error(`${res.status} ${(await res.json()).title}`)
+const { connections } = await res.json()
+console.log(connections.map((c) => `${c.id}  ${c.name} (${c.driver})`).join('\n'))
+```
+
+</TabItem>
+<TabItem label="Python">
+
+```python
+import os, requests
+
+res = requests.get(
+    "https://your-dblumi/api/v1/connections",
+    headers={"Authorization": f"Bearer {os.environ['DBLUMI_TOKEN']}"},
+)
+res.raise_for_status()
+for c in res.json()["connections"]:
+    print(c["id"], c["name"], c["driver"])
+```
+
+</TabItem>
+</Tabs>
+
+### Running a query
+
+`POST /api/v1/query` runs one statement (or one mongosh command on MongoDB) on a connection, under your permissions and the [guardrails](/dblumi/features/sql-editor/#safety-guardrails). Its body:
+
+| Field | Purpose |
+|---|---|
+| `connectionId` | the connection (required) |
+| `sql` | the statement (required, up to 100,000 characters) |
+| `database` | another database of the same server (optional) |
+| `limit`, `offset` | rows returned: `limit` from 1 to 10,000 (default 1,000), `offset` from 0 |
+| `sort` | `[{ "column": "name", "direction": "asc" }]`, applied on top of the statement |
+| `force` | `true` to confirm a statement the guardrails flagged |
+
+The answer is a **Server-Sent Events** stream: `columns` (the column list), then `rows` (batches of 100 rows), then `done` (`rowCount`, `durationMs`) — or `error` (`message`, `detail`).
+
+<Tabs syncKey="lang">
+<TabItem label="curl">
+
+```bash
+curl -N https://your-dblumi/api/v1/query \
+  -H "Authorization: Bearer $DBLUMI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"connectionId": "<connection id>", "sql": "SELECT id, email FROM users ORDER BY id", "limit": 50}'
+```
+
+```text
+event: columns
+data: [{"name":"id","type":"int4"},{"name":"email","type":"text"}]
+
+event: rows
+data: [{"id":1,"email":"ada@example.com"},…]
+
+event: done
+data: {"rowCount":50,"durationMs":12}
+```
+
+</TabItem>
+<TabItem label="JavaScript">
+
+```js
+async function query(connectionId, sql, limit = 1000) {
+  const res = await fetch('https://your-dblumi/api/v1/query', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.DBLUMI_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ connectionId, sql, limit }),
+  })
+  if (!res.ok) throw new Error(JSON.stringify(await res.json()))
+  const rows = []
+  for (const block of (await res.text()).split('\n\n')) {
+    const event = block.match(/^event: (.*)$/m)?.[1]
+    const data = block.match(/^data: (.*)$/m)?.[1]
+    if (event === 'rows') rows.push(...JSON.parse(data))
+    if (event === 'error') throw new Error(JSON.parse(data).message)
+  }
+  return rows
+}
+```
+
+</TabItem>
+<TabItem label="Python">
+
+```python
+import json, os, requests
+
+def query(connection_id, sql, limit=1000):
+    res = requests.post(
+        "https://your-dblumi/api/v1/query",
+        headers={"Authorization": f"Bearer {os.environ['DBLUMI_TOKEN']}"},
+        json={"connectionId": connection_id, "sql": sql, "limit": limit},
+        stream=True,
+    )
+    if not res.ok:
+        raise RuntimeError(res.json())
+    rows, event = [], None
+    for line in res.iter_lines(decode_unicode=True):
+        if line.startswith("event: "):
+            event = line[7:]
+        elif line.startswith("data: "):
+            data = json.loads(line[6:])
+            if event == "rows":
+                rows.extend(data)
+            elif event == "error":
+                raise RuntimeError(data["message"])
+    return rows
+```
+
+</TabItem>
+</Tabs>
+
+A statement the guardrails flag (`DELETE` without `WHERE`, `DROP`…) is not run: the API answers `422` with `{ "type": "guardrail", "level", "message", "hint" }`. Send it again with `"force": true` to confirm — if your access to the connection allows it.
+
+:::note[Calling from a browser]
+In production the server sends no CORS headers: a page served from another origin cannot call the API. Call it from a server, a script or a CI — or from pages served by dblumi itself.
+:::
+
+## Endpoint groups
+
+The Swagger UI at `/api/docs` is the reference: every documented endpoint, its parameters, schemas and responses. The main groups:
+
+| Group | Main endpoints |
+|---|---|
+| **Health** | `GET /api/health` |
+| **Auth** | `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`, `PATCH /api/v1/auth/language`; integration tokens under `/api/v1/me/tokens` |
+| **Connections** | `GET`/`POST /api/v1/connections`, `GET`/`PUT`/`DELETE /api/v1/connections/{id}`, `POST /api/v1/connections/{id}/test`, `POST /api/v1/connections/test-raw`, `GET /api/v1/connections/{id}/schema`, `POST /api/v1/connections/{id}/table-count` |
+| **Query** | `POST /api/v1/query` (SSE), `POST /api/v1/query/count` |
+| **Saved queries** | `GET`/`POST /api/v1/saved-queries`, `GET`/`PUT`/`DELETE /api/v1/saved-queries/{id}`, their shares (`/shares`), versions (`/versions`) and messages (`/messages`), `PATCH /api/v1/saved-queries/reorder` |
+| **Copilot** | `POST /api/v1/copilot`: generate SQL with the configured AI |
+| **Sharing** | `GET /api/v1/sharing/groups`, `GET /api/v1/sharing/users` |
+| **Settings** | `GET /api/v1/settings/auth-providers`, `GET /api/v1/settings/copilot-info` |
+| **Admin** | users (`/api/v1/admin/users`), groups and their members (`/api/v1/admin/groups/{id}/members`) |
+| **API client** | datasets (`/api/v1/api-collections/{id}/datasets`), server-side run (`POST /api/v1/api-collections/{id}/run`) |
+
+Lists come back whole, wrapped in an object (`{ "connections": [...] }`, `{ "savedQueries": [...] }`, `{ "tokens": [...] }`): there is no page cursor. Only query results are paged, with `limit` and `offset`.
+
+### Permissions
+
+The API applies the same rules as the interface (see [Permissions](/dblumi/features/permissions/)):
+
+- you only see the connections, databases and tables your groups give you access to; a connection you cannot use answers `404`, as if it did not exist;
+- what a statement may do depends on your access (**Read**, **Write**, **Full**…), and a read-only connection stays read-only;
+- **Admin** endpoints need the matching right (**Manage users**…) or membership of **Administrators**, otherwise `403`.
+
+## Running API collections from a CI
+
+`POST /api/v1/api-collections/{id}/run` runs an [API client](/dblumi/features/api-client/) collection on the server, applies its variables taken from responses and its assertions, and returns a JSON report — or, with `?format=junit`, a **JUnit XML** report a CI can display. Its optional body takes the runner's options: `folderId`, `requestIds`, `environmentId`, `datasetId`, `iterations`, `delayMs`, `stopOnFailure`.
+
+```bash
+curl -fsS -X POST \
+  -H "Authorization: Bearer $DBLUMI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"environmentId": "<environment id>", "stopOnFailure": true}' \
+  "https://your-dblumi/api/v1/api-collections/<collection id>/run?format=junit" \
+  -o junit.xml
+```
+
+The call answers `200` even when tests fail: read `summary.failed` in the JSON, or the failures of the JUnit report. A GitHub Actions example, the limits (JavaScript scripts are not run server-side) and scheduled runs are described in [API client › Automated tests](/dblumi/features/api-client/#automated-tests).
+
+## Errors
+
+An error comes back with an HTTP status and a JSON body. Most follow the *problem* format:
+
+```json
+{ "type": "https://dblumi.dev/errors/403", "title": "Droit insuffisant.", "status": 403 }
+```
+
+`title` is a human-readable message (often in French), `status` repeats the HTTP status: rely on the status, not on the text. Two other shapes exist:
+
+- **invalid body** (`400`): `{ "success": false, "error": { "name": "ZodError", "issues": [{ "path": ["sql"], "message": "…" }] } }`, one issue per field;
+- **query errors**: `{ "type": "error", "message": "…" }` (unknown connection, unparsable statement), and the `422` guardrail answer above.
+
+| Status | Meaning |
+|---|---|
+| `400` | invalid body or parameters |
+| `401` | no token, or an invalid, expired or revoked one (`Invalid, expired or revoked integration token`) |
+| `403` | missing right; token not allowed on this surface (`Ce jeton d’intégration n’est pas autorisé sur cette surface.`); token management with a token |
+| `404` | not found — or not visible to you |
+| `422` | statement flagged by the guardrails: confirm with `force: true` |
+| `500` | internal error (details in the server logs, never in the answer) |

@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useThemeStore } from '@/stores/theme.store'
 import { ChangePasswordDialog } from '@/components/auth/ChangePasswordDialog'
+import { IntegrationsPage } from '@/components/integrations/IntegrationsPage'
+import { selectIntegrations } from '@/components/integrations/integrations.store'
 import { toast } from 'sonner'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { dropStatement } from '@/lib/query-dialect'
-import { runStatement } from '@/lib/run-statement'
 import {
   DndContext,
   PointerSensor,
@@ -20,50 +20,37 @@ import {
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import {
-  LayoutDashboard,
   Table2,
   TerminalSquare,
-  Database,
   LogOut,
   ChevronsUpDown,
   Plus,
   Check,
-  ChevronRight,
   ChevronDown,
-  Key,
-  Columns3,
-  RefreshCw,
-  Search,
   FileCode2,
   X,
   Play,
   Loader2,
   Save,
-  Pencil,
-  Trash2,
   MoreHorizontal,
   Sparkles,
   Languages,
-  Eye,
   Braces,
   Settings2,
-  Upload,
-  FileUp,
   KeyRound,
+  Webhook,
   Sun,
   Moon,
   Monitor,
-  Download,
-  ArrowLeftRight,
+  History,
+  CalendarClock,
 } from 'lucide-react'
 import {
   SidebarProvider,
   Sidebar,
-  SidebarHeader,
   SidebarContent,
   SidebarFooter,
   SidebarGroup,
-  SidebarGroupLabel,
   SidebarGroupContent,
   SidebarMenu,
   SidebarMenuItem,
@@ -90,9 +77,6 @@ import {
   ContextMenuItem,
   ContextMenuSeparator,
   ContextMenuShortcut,
-  ContextMenuSub,
-  ContextMenuSubContent,
-  ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
 import {
@@ -111,505 +95,66 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  TooltipProvider,
-} from '@/components/ui/tooltip'
+  TooltipProvider, Tip } from '@/components/ui/tooltip'
 import {
   ResizablePanelGroup,
   ResizablePanel,
   ResizableHandle,
 } from '@/components/ui/resizable'
-import { connectionsApi, type Connection, type DbDriver, type SchemaTable, type SchemaFunction } from '@/api/connections'
+import { connectionsApi, type Connection } from '@/api/connections'
 import { savedQueriesApi } from '@/api/saved-queries'
 import { useAuthStore } from '@/stores/auth.store'
-import { useEditorStore } from '@/stores/editor.store'
+import { adminAccessOf, can } from '@/lib/permissions'
+import type { User } from '@/api/auth'
+import { useEditorStore, type DbTarget } from '@/stores/editor.store'
+import { DbExplorer } from '@/components/explorer/DbExplorer'
 import { SchemaSidebar } from '@/components/schema/SchemaSidebar'
 import { SqlEditor } from '@/components/editor/SqlEditor'
 import { ResultsTable } from '@/components/results/ResultsTable'
+import { ExplainButton } from '@/components/results/ExplainButton'
+import { ExplainQueryButton } from '@/components/copilot/ExplainQueryButton'
 import { GuardrailModal } from '@/components/results/GuardrailModal'
+import { QueryBuilderHost } from '@/components/query-builder/QueryBuilderDialog'
+import { QueryBuilderButton } from '@/components/query-builder/QueryBuilderButton'
 import { ConnectionModal } from '@/components/connections/ConnectionModal'
+import { ApiRequestEditor } from '@/components/api/ApiRequestEditor'
+import { ApiDialogsHost } from '@/components/api/ApiDialogsHost'
+import { saveApiTab } from '@/components/api/api.store'
+import { MethodBadge } from '@/components/api/common'
 import { SaveQueryModal } from '@/components/saved-queries/SaveQueryModal'
 import { CommandPalette } from '@/components/command-palette/CommandPalette'
-import { SavedQueriesPanel } from '@/components/saved-queries/SavedQueriesPanel'
+import { QueryHistoryPanel } from '@/components/history/QueryHistoryPanel'
+import { setHistoryOpen } from '@/stores/history.store'
 import { CopilotPanel } from '@/components/copilot/CopilotPanel'
 import { CopilotStar } from '@/components/copilot/CopilotStar'
 import { useCopilotInfo } from '@/api/settings'
+import { setCopilotOpen, useCopilotStore } from '@/stores/copilot.store'
 
 const COPILOT_SHORTCUT = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘J' : 'Ctrl J'
 import { CollabChat } from '@/components/editor/CollabChat'
 import { AdminPage } from '@/components/admin/AdminPage'
 import { OverviewPage } from '@/components/overview/OverviewPage'
-import { TableStructureEditor } from '@/components/schema/TableStructureEditor'
 import { SlideToConfirm } from '@/components/ui/slide-to-confirm'
+import { lookHex } from '@/components/ui/look'
 import { ImportDialog } from '@/components/import/ImportDialog'
-import { SyncDialog } from '@/components/sync/SyncDialog'
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet'
+import { SyncDialog, type SyncPreset } from '@/components/sync/SyncDialog'
+import { CompareDialog } from '@/components/compare/CompareDialog'
+import { ScheduledTasksDialog } from '@/components/tasks/ScheduledTasksDialog'
+import { openTasks } from '@/components/tasks/tasks.store'
+import { AiGenerateDialog } from '@/components/ai-generate/AiGenerateDialog'
 import { cn } from '@/lib/utils'
-import { driverCaps } from '@/lib/drivers'
-import { useI18n } from '@/i18n'
+import { useI18n, type TranslationKey } from '@/i18n'
 import { useDynamicHead } from '@/hooks/use-dynamic-head'
 
-type NavPage = 'overview' | 'tables' | 'sql-editor' | 'admin'
-
-const NAV_ITEMS = [
-  { id: 'overview' as NavPage, labelKey: 'nav.overview' as const, icon: LayoutDashboard },
-  { id: 'tables' as NavPage, labelKey: 'nav.tables' as const, icon: Table2 },
-  { id: 'sql-editor' as NavPage, labelKey: 'nav.sqlEditor' as const, icon: TerminalSquare },
-]
-
-import { DriverIcon } from '@/components/ui/driver-icon'
-import { Skeleton } from '@/components/ui/skeleton'
-
-function EnvBadge({ env }: { env: string }) {
-  let cls = 'bg-muted text-muted-foreground border-border'
-  switch (env.toLowerCase()) {
-    case 'prod':    cls = 'bg-destructive/15 text-destructive border-destructive/30'; break
-    case 'staging': cls = 'bg-warning/15 text-warning border-warning/30'; break
-    case 'dev':     cls = 'bg-primary/15 text-primary border-primary/30'; break
-    case 'local':   cls = 'bg-muted text-muted-foreground border-border'; break
-  }
-  return (
-    <span className={cn('px-1 py-px rounded text-[9px] font-bold uppercase tracking-widest border leading-none', cls)}>
-      {env}
-    </span>
-  )
+/** Under the e-mail of the user menu: « Administrateur », or the user's own groups. */
+function userGroupsLabel(user: User | null, t: (key: TranslationKey) => string) {
+  if (!user) return ''
+  if (user.isAdmin) return t('user.admin')
+  const groups = (user.groups ?? []).filter((g) => g.kind === 'custom').map((g) => g.name)
+  return groups.length ? groups.join(', ') : t('user.member')
 }
 
-// ── Schema tree (shown inline in sidebar when Tables is selected) ───────
-function SchemaNav({ connectionId, onImport, onSync }: { connectionId: string; onImport: () => void; onSync: () => void }) {
-  const { openTable, openFunction, activeConnectionId, setPendingCsvImport } = useEditorStore()
-  const { isMobile, setOpenMobile } = useSidebar()
-  const { t } = useI18n()
-  const { data: connListData } = useQuery({ queryKey: ['connections'], queryFn: connectionsApi.list, staleTime: 5 * 60 * 1000 })
-  const isProd = connListData?.connections.find((c) => c.id === connectionId)?.environment?.toLowerCase() === 'prod'
-  const activeDriver = connListData?.connections.find((c) => c.id === connectionId)?.driver
-  // Entry points the driver cannot honour are hidden (see DRIVER_CAPS): the
-  // structure editor only emits PostgreSQL/MySQL/Oracle/SQLite DDL, and the API
-  // refuses the import wizard or sync for some drivers (400) — don't offer a
-  // wizard that can only fail on its last step.
-  const caps = driverCaps(activeDriver)
-  const supportsStructureEditor = caps.structureEditor
-  const supportsCsvImport = caps.csvImport
-  const supportsImport = caps.importWizard
-  const supportsSync = caps.sync
-  const supportsDrop = caps.drop
-  const qcSchema = useQueryClient()
-  const [tableSearch, setTableSearch] = useState('')
-  const [expanded, setExpanded] = useState<Set<string>>(new Set())
-  const [sectionsOpen, setSectionsOpen] = useState<{ tables: boolean; views: boolean; functions: boolean }>({ tables: true, views: true, functions: true })
-  const [dropTarget, setDropTarget] = useState<{ name: string; type: 'table' | 'view' | 'function' | 'procedure' } | null>(null)
-  const [structureTable, setStructureTable] = useState<SchemaTable | null>(null)
-
-  const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['schema', connectionId],
-    queryFn: () => connectionsApi.schema(connectionId),
-    staleTime: 5 * 60 * 1000,
-    retry: 1,
-  })
-
-  const handleDump = useCallback(async (tables: string[], includeData: boolean) => {
-    try {
-      const sql = await connectionsApi.dump(connectionId, tables, includeData)
-      // mongosh script, redis-cli commands, or SQL.
-      const ext = activeDriver === 'mongodb' ? 'js' : activeDriver === 'redis' ? 'redis' : 'sql'
-      const blob = new Blob([sql], { type: ext === 'js' ? 'text/javascript' : ext === 'redis' ? 'text/plain' : 'text/sql' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      // A Redis pattern (user:*) is not a valid file name.
-      a.download = tables.length === 1 ? `${tables[0]!.replace(/[:*?]/g, '_')}.${ext}` : `dump.${ext}`
-      a.click()
-      URL.revokeObjectURL(url)
-    } catch { /* toast could go here */ }
-  }, [connectionId, activeDriver])
-
-  const lc = tableSearch.toLowerCase()
-  const tables: SchemaTable[] | undefined = data?.tables.filter(
-    (t) =>
-      t.name.toLowerCase().includes(lc) ||
-      t.columns.some((c) => c.name.toLowerCase().includes(lc)),
-  )
-  const functions: SchemaFunction[] = (data?.functions ?? []).filter(
-    (f) => f.name.toLowerCase().includes(lc),
-  )
-
-  const toggle = (name: string) =>
-    setExpanded((s) => {
-      const n = new Set(s)
-      n.has(name) ? n.delete(name) : n.add(name)
-      return n
-    })
-
-  return (
-    <>
-      {/* search + refresh — hidden when sidebar is collapsed */}
-      <div className="group-data-[collapsible=icon]:hidden flex items-center gap-1 px-2 pt-1 pb-1.5">
-        <div className="relative flex-1">
-          <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-text-muted pointer-events-none" />
-          <Input
-            value={tableSearch}
-            onChange={(e) => setTableSearch(e.target.value)}
-            placeholder={t('common.filterTables')}
-            className="h-6 pl-6 pr-2 text-xs"
-          />
-        </div>
-        <button
-          onClick={() => void refetch()}
-          className="p-1 rounded text-text-muted hover:text-foreground hover:bg-sidebar-accent transition-colors"
-        >
-          <RefreshCw className={cn('h-3 w-3', isLoading && 'animate-spin')} />
-        </button>
-      </div>
-
-      {/* table + view list — hidden when sidebar is collapsed */}
-      <div className="group-data-[collapsible=icon]:hidden overflow-y-auto flex-1 px-1 pb-2">
-        {isLoading && (
-          <>
-            <div className="flex items-center gap-2 px-3 py-3 text-xs text-muted-foreground">
-              <RefreshCw className="h-3 w-3 animate-spin" />
-              {t('common.loading')}
-            </div>
-            <div className="space-y-1 px-2 pb-2">
-              {[...Array(8)].map((_, i) => (
-                <div key={i} className="flex items-center gap-2 py-1">
-                  <Skeleton className="h-3 w-3 rounded-sm" />
-                  <Skeleton className="h-3 flex-1" style={{ maxWidth: `${60 + ((i * 13) % 35)}%` }} />
-                </div>
-              ))}
-            </div>
-          </>
-        )}
-
-        {isError && !isLoading && (
-          // Without this the sidebar shows "no table found" for a failed query:
-          // a Trino connection with no catalog answers 502 with an explanatory
-          // French message that the user would otherwise never see.
-          <div className="mx-2 my-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2">
-            <p className="text-xs text-destructive break-words">
-              {error instanceof Error ? error.message : t('common.schemaError')}
-            </p>
-            <button
-              onClick={() => void refetch()}
-              className="mt-1.5 text-xs text-text-muted underline hover:text-foreground"
-            >
-              {t('common.retry')}
-            </button>
-          </div>
-        )}
-
-        {(() => {
-          const onlyTables = tables?.filter((item) => item.type !== 'view') ?? []
-          const onlyViews = tables?.filter((item) => item.type === 'view') ?? []
-
-          const handleDrop = async () => {
-            if (!dropTarget) return
-            // Run aside: going through the active tab overwrote (and, on a
-            // collaborative tab, broadcast) the user's unsaved query.
-            const failed = await runStatement(connectionId, dropStatement(activeDriver, dropTarget.type, dropTarget.name))
-            if (!failed) qcSchema.invalidateQueries({ queryKey: ['schema', connectionId] })
-            setDropTarget(null)
-          }
-
-          const renderItem = (item: SchemaTable) => {
-            const isOpen = expanded.has(item.name)
-            const isView = item.type === 'view'
-            return (
-              <ContextMenu key={item.name}>
-                <ContextMenuTrigger asChild>
-                  <div>
-                    <div
-                      draggable
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData('text/plain', item.name)
-                        e.dataTransfer.setData('application/x-dblumi-schema', 'table')
-                        e.dataTransfer.effectAllowed = 'copy'
-                      }}
-                      className="flex items-center gap-0 rounded-md text-[12px] text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent transition-colors cursor-grab active:cursor-grabbing"
-                    >
-                      <button onClick={() => toggle(item.name)} className="flex items-center justify-center w-6 h-7 flex-shrink-0 rounded-l-md">
-                        {isOpen ? <ChevronDown className="h-3 w-3 text-text-muted" /> : <ChevronRight className="h-3 w-3 text-text-muted" />}
-                      </button>
-                      <button onClick={() => { void openTable(item.name); if (isMobile) setOpenMobile(false) }} className="flex-1 flex items-center gap-1.5 py-[5px] pr-1.5 min-w-0">
-                        {isView ? <Eye className={cn('h-3 w-3 flex-shrink-0', isProd ? 'text-destructive/70' : 'text-blue-400/70')} /> : <Table2 className={cn('h-3 w-3 flex-shrink-0', isProd ? 'text-destructive/70' : 'text-primary/70')} />}
-                        <span className="truncate font-mono">{item.name}</span>
-                        <span className="ml-auto text-[10px] text-text-muted opacity-60 flex-shrink-0 tabular-nums">{item.columns.length}</span>
-                      </button>
-                    </div>
-                    {isOpen && (
-                      <div className="ml-3 pl-2 border-l border-sidebar-border">
-                        {item.columns.map((col) => (
-                          <div key={col.name} className="flex items-center gap-1.5 px-1.5 py-[3px] text-[11px] text-text-muted hover:text-muted-foreground transition-colors">
-                            {col.primaryKey ? <Key className="h-2.5 w-2.5 text-warning flex-shrink-0" /> : <Columns3 className="h-2.5 w-2.5 opacity-30 flex-shrink-0" />}
-                            <span className="truncate font-mono">{col.name}</span>
-                            <span className="ml-auto text-[10px] opacity-40 font-mono flex-shrink-0">{col.dataType}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </ContextMenuTrigger>
-                <ContextMenuContent className="w-48">
-                  <ContextMenuItem className="gap-2 text-xs" onClick={() => { void openTable(item.name); if (isMobile) setOpenMobile(false) }}>
-                    <Table2 className="h-3.5 w-3.5" />
-                    {t('sq.open')}
-                  </ContextMenuItem>
-                  {!isView && (<>
-                    {supportsStructureEditor && (<>
-                      <ContextMenuSeparator />
-                      <ContextMenuItem className="gap-2 text-xs" onClick={() => setStructureTable(item)}>
-                        <Settings2 className="h-3.5 w-3.5" />
-                        {t('table.modifyStructure')}
-                      </ContextMenuItem>
-                    </>)}
-                    {supportsCsvImport && (<>
-                      <ContextMenuSeparator />
-                      <ContextMenuItem className="gap-2 text-xs" onClick={() => { void openTable(item.name); setPendingCsvImport(item.name) }}>
-                        <Upload className="h-3.5 w-3.5" />
-                        {t('table.importCsv')}
-                      </ContextMenuItem>
-                      {supportsImport && (
-                        <ContextMenuItem className="gap-2 text-xs" onClick={onImport}>
-                          <FileUp className="h-3.5 w-3.5" />
-                          {t('import.title')}
-                        </ContextMenuItem>
-                      )}
-                    </>)}
-                  </>)}
-                  <ContextMenuSeparator />
-                  <ContextMenuSub>
-                    <ContextMenuSubTrigger className="gap-2 text-xs">
-                      <Download className="h-3.5 w-3.5" />
-                      {t('dump.table')}
-                    </ContextMenuSubTrigger>
-                    <ContextMenuSubContent className="w-44">
-                      <ContextMenuItem className="text-xs" onClick={() => void handleDump([item.name], false)}>
-                        {t('dump.structureOnly')}
-                      </ContextMenuItem>
-                      <ContextMenuItem className="text-xs" onClick={() => void handleDump([item.name], true)}>
-                        {t('dump.structureAndData')}
-                      </ContextMenuItem>
-                    </ContextMenuSubContent>
-                  </ContextMenuSub>
-                  {supportsDrop && (<>
-                    <ContextMenuSeparator />
-                    <ContextMenuItem className="gap-2 text-xs text-destructive focus:text-destructive"
-                      onClick={() => setDropTarget({ name: item.name, type: isView ? 'view' : 'table' })}>
-                      <Trash2 className="h-3.5 w-3.5" />
-                      {t('common.delete')}
-                    </ContextMenuItem>
-                  </>)}
-                </ContextMenuContent>
-              </ContextMenu>
-            )
-          }
-
-          const toggleSection = (key: 'tables' | 'views' | 'functions') =>
-            setSectionsOpen((s) => ({ ...s, [key]: !s[key] }))
-
-          return (
-            <>
-              {/* Tables accordion */}
-              <ContextMenu>
-                <ContextMenuTrigger asChild>
-                  <div>
-                    <div className="flex items-center gap-0 px-2 pt-2 pb-1">
-                      <button onClick={() => toggleSection('tables')}
-                        className="flex-1 flex items-center gap-1.5 hover:bg-sidebar-accent rounded-md transition-colors py-0.5">
-                        {sectionsOpen.tables ? <ChevronDown className="h-3 w-3 text-text-muted" /> : <ChevronRight className="h-3 w-3 text-text-muted" />}
-                        <Table2 className={cn('h-3 w-3', isProd ? 'text-destructive/50' : 'text-primary/50')} />
-                        <span className="text-[10px] font-semibold uppercase tracking-widest text-text-muted">Tables</span>
-                        <span className="text-[10px] text-text-muted/50 tabular-nums">{onlyTables.length}</span>
-                      </button>
-                      {supportsStructureEditor && (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <button onClick={() => setStructureTable({ name: '', type: 'table', columns: [] })}
-                              className="p-1 rounded text-text-muted hover:text-foreground hover:bg-sidebar-accent transition-colors">
-                              <Plus className="h-3 w-3" />
-                            </button>
-                          </TooltipTrigger>
-                          <TooltipContent side="right">{t('table.newTable')}</TooltipContent>
-                        </Tooltip>
-                      )}
-                    </div>
-                    {sectionsOpen.tables && onlyTables.map(renderItem)}
-                  </div>
-                </ContextMenuTrigger>
-                <ContextMenuContent className="w-48">
-                  {supportsStructureEditor && (
-                    <ContextMenuItem className="gap-2 text-xs" onClick={() => setStructureTable({ name: '', type: 'table', columns: [] })}>
-                      <Plus className="h-3.5 w-3.5" />
-                      {t('table.newTable')}
-                    </ContextMenuItem>
-                  )}
-                  {supportsImport && (
-                    <ContextMenuItem className="gap-2 text-xs" onClick={onImport}>
-                      <FileUp className="h-3.5 w-3.5" />
-                      {t('import.title')}
-                    </ContextMenuItem>
-                  )}
-                  {supportsSync && (<>
-                    <ContextMenuSeparator />
-                    <ContextMenuItem className="gap-2 text-xs" onClick={onSync}>
-                      <ArrowLeftRight className="h-3.5 w-3.5" />
-                      {t('sync.title')}
-                    </ContextMenuItem>
-                  </>)}
-                  {onlyTables.length > 0 && (<>
-                    {/* Every block above is hidden on Trino: no leading separator. */}
-                    {(supportsStructureEditor || supportsImport) && <ContextMenuSeparator />}
-                    <ContextMenuSub>
-                      <ContextMenuSubTrigger className="gap-2 text-xs">
-                        <Download className="h-3.5 w-3.5" />
-                        {t('dump.allTables')}
-                      </ContextMenuSubTrigger>
-                      <ContextMenuSubContent className="w-44">
-                        <ContextMenuItem className="text-xs" onClick={() => void handleDump(onlyTables.map((t) => t.name), false)}>
-                          {t('dump.structureOnly')}
-                        </ContextMenuItem>
-                        <ContextMenuItem className="text-xs" onClick={() => void handleDump(onlyTables.map((t) => t.name), true)}>
-                          {t('dump.structureAndData')}
-                        </ContextMenuItem>
-                      </ContextMenuSubContent>
-                    </ContextMenuSub>
-                  </>)}
-                </ContextMenuContent>
-              </ContextMenu>
-
-              {/* Views accordion */}
-              {onlyViews.length > 0 && (
-                <div>
-                  <button onClick={() => toggleSection('views')}
-                    className="w-full flex items-center gap-1.5 px-2 pt-2 pb-1 hover:bg-sidebar-accent rounded-md transition-colors">
-                    {sectionsOpen.views ? <ChevronDown className="h-3 w-3 text-text-muted" /> : <ChevronRight className="h-3 w-3 text-text-muted" />}
-                    <Eye className={cn('h-3 w-3', isProd ? 'text-destructive/50' : 'text-blue-400/50')} />
-                    <span className="text-[10px] font-semibold uppercase tracking-widest text-text-muted">Views</span>
-                    <span className="text-[10px] text-text-muted/50 tabular-nums">{onlyViews.length}</span>
-                  </button>
-                  {sectionsOpen.views && onlyViews.map(renderItem)}
-                </div>
-              )}
-
-              {/* Functions & Procedures accordion */}
-              {functions.length > 0 && (
-                <div>
-                  <button onClick={() => toggleSection('functions')}
-                    className="w-full flex items-center gap-1.5 px-2 pt-2 pb-1 hover:bg-sidebar-accent rounded-md transition-colors">
-                    {sectionsOpen.functions ? <ChevronDown className="h-3 w-3 text-text-muted" /> : <ChevronRight className="h-3 w-3 text-text-muted" />}
-                    <Braces className={cn('h-3 w-3', isProd ? 'text-destructive/50' : 'text-orange-400/50')} />
-                    <span className="text-[10px] font-semibold uppercase tracking-widest text-text-muted">Functions</span>
-                    <span className="text-[10px] text-text-muted/50 tabular-nums">{functions.length}</span>
-                  </button>
-                  {sectionsOpen.functions && functions.map((fn, idx) => (
-                    <ContextMenu key={`${fn.kind}-${fn.name}-${idx}`}>
-                      <ContextMenuTrigger asChild>
-                        <button
-                          draggable
-                          onDragStart={(e) => {
-                            const args = fn.arguments ? fn.arguments.split(',').map((a) => a.trim().split(/\s+/)[0]).filter(Boolean).join(', ') : ''
-                            e.dataTransfer.setData('text/plain', `${fn.name}(${args})`)
-                            e.dataTransfer.setData('application/x-dblumi-schema', 'function')
-                            e.dataTransfer.effectAllowed = 'copy'
-                          }}
-                          onClick={async () => {
-                            if (!activeConnectionId) return
-                            try {
-                              const res = await connectionsApi.getFunction(activeConnectionId, fn.name)
-                              openFunction(res.function.name, res.function.source ?? '', res.function.params ?? [])
-                            } catch { /* ignore */ }
-                          }}
-                          className="w-full flex items-center gap-1.5 px-1.5 py-[5px] ml-1 rounded-md text-[12px] text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent transition-colors cursor-grab active:cursor-grabbing"
-                        >
-                          <Braces className={cn('h-3 w-3 flex-shrink-0', fn.kind === 'procedure' ? 'text-purple-400/70' : isProd ? 'text-destructive/70' : 'text-orange-400/70')} />
-                          <span className="truncate font-mono">{fn.name}</span>
-                          <span className="ml-auto text-[10px] text-text-muted/40 font-mono flex-shrink-0 truncate max-w-[80px]">
-                            {fn.kind === 'procedure' ? 'proc' : fn.return_type || 'fn'}
-                          </span>
-                        </button>
-                      </ContextMenuTrigger>
-                      <ContextMenuContent className="w-44">
-                        <ContextMenuItem className="gap-2 text-xs" onClick={async () => {
-                          if (!activeConnectionId) return
-                          try {
-                            const res = await connectionsApi.getFunction(activeConnectionId, fn.name)
-                            openFunction(res.function.name, res.function.source ?? '', res.function.params ?? [])
-                          } catch { /* ignore */ }
-                        }}>
-                          <Braces className="h-3.5 w-3.5" />
-                          {t('sq.open')}
-                        </ContextMenuItem>
-                        <ContextMenuSeparator />
-                        <ContextMenuItem className="gap-2 text-xs text-destructive focus:text-destructive"
-                          onClick={() => setDropTarget({ name: fn.name, type: fn.kind === 'procedure' ? 'procedure' : 'function' })}>
-                          <Trash2 className="h-3.5 w-3.5" />
-                          {t('common.delete')}
-                        </ContextMenuItem>
-                      </ContextMenuContent>
-                    </ContextMenu>
-                  ))}
-                </div>
-              )}
-
-              {onlyTables.length === 0 && onlyViews.length === 0 && functions.length === 0 && !isLoading && !isError && (
-                <p className="px-3 py-2 text-xs text-text-muted">{t('common.noTableFound')}</p>
-              )}
-
-              {/* Drop confirmation dialog */}
-              <Dialog open={dropTarget !== null} onOpenChange={(o) => { if (!o) setDropTarget(null) }}>
-                <DialogContent className="sm:max-w-sm bg-card border-border-subtle">
-                  <DialogHeader>
-                    <DialogTitle className="text-base">
-                      {dropTarget?.type === 'view' ? 'DROP VIEW' : 'DROP TABLE'}
-                    </DialogTitle>
-                  </DialogHeader>
-                  <p className="text-sm text-muted-foreground">
-                    {dropTarget?.type === 'view'
-                      ? <>{t('common.dropView')} <span className="font-semibold text-foreground font-mono">{dropTarget?.name}</span> {t('common.dropViewConfirm')}</>
-                      : <>{t('common.dropTable')} <span className="font-semibold text-foreground font-mono">{dropTarget?.name}</span> {t('common.dropTableConfirm')}</>
-                    }
-                  </p>
-                  <DialogFooter className="flex-col gap-2 sm:flex-col">
-                    <SlideToConfirm
-                      variant="destructive"
-                      label={dropTarget?.type === 'view' ? 'DROP VIEW' : 'DROP TABLE'}
-                      onConfirm={handleDrop}
-                    />
-                    <Button variant="ghost" size="sm" className="w-full" onClick={() => setDropTarget(null)}>{t('common.cancel')}</Button>
-                  </DialogFooter>
-                </DialogContent>
-              </Dialog>
-            </>
-          )
-        })()}
-      </div>
-
-      {/* Table structure Sheet */}
-      <Sheet open={structureTable !== null} onOpenChange={(o) => { if (!o) setStructureTable(null) }}>
-        <SheetContent className="sm:max-w-2xl bg-card flex flex-col overflow-hidden">
-          <SheetHeader>
-            <SheetTitle>{t('table.modifyStructure')}</SheetTitle>
-          </SheetHeader>
-          {structureTable && (
-            <TableStructureEditor
-              table={structureTable}
-              connectionId={activeConnectionId!}
-              driver={(connListData?.connections.find((c) => c.id === connectionId)?.driver ?? 'postgresql') as 'postgresql' | 'mysql'}
-              onClose={() => {
-                setStructureTable(null)
-                qcSchema.invalidateQueries({ queryKey: ['schema', connectionId] })
-              }}
-            />
-          )}
-        </SheetContent>
-      </Sheet>
-    </>
-  )
-}
-
+type NavPage = 'overview' | 'tables' | 'sql-editor' | 'admin' | 'integrations'
 
 // ── Sortable single tab ───────────────────────────────────────────────────
 function SortableTab({
@@ -636,12 +181,15 @@ function SortableTab({
   const { t } = useI18n()
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: tab.id })
   const connCache = useQueryClient().getQueryData<{ connections: Connection[] }>(['connections'])
-  const connColor = tab.connectionId ? connCache?.connections.find((c) => c.id === tab.connectionId)?.color ?? undefined : undefined
+  const tabConn = tab.connectionId ? connCache?.connections.find((c) => c.id === tab.connectionId) : undefined
+  const connColor = lookHex(tabConn?.color)
+  const tabDatabase = tab.database ?? tabConn?.database ?? null
+  const tooltip = [tab.name, tabConn && `${tabConn.name}${tabDatabase ? ` › ${tabDatabase}` : ''}`].filter(Boolean).join('\n')
 
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
-        <div
+        <Tip label={tooltip}><div
           ref={setNodeRef}
           style={{ transform: CSS.Transform.toString(transform), transition, zIndex: isDragging ? 10 : undefined }}
           className={cn(
@@ -651,7 +199,10 @@ function SortableTab({
               : 'text-muted-foreground hover:text-foreground hover:bg-surface-raised',
             isDragging && 'opacity-50',
           )}
-          onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); onClose() } }}
+          // Middle click closes. Preventing its mousedown stops the browser's
+          // autoscroll on the scrollable tab bar, which otherwise eats the auxclick.
+          onMouseDown={(e) => { if (e.button === 1) e.preventDefault() }}
+          onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); e.stopPropagation(); onClose() } }}
         >
           <div
             {...attributes}
@@ -659,13 +210,19 @@ function SortableTab({
             onClick={onActivate}
             className="flex items-center gap-1.5 cursor-pointer"
           >
-            {tab.kind === 'table' ? <Table2 className="h-3 w-3 flex-shrink-0 opacity-70" style={connColor ? { color: connColor } : undefined} />
+            {tab.kind === 'api' ? <MethodBadge method={tab.api?.spec.method ?? 'GET'} className="w-auto text-[8px]" />
+              : tab.kind === 'table' ? <Table2 className="h-3 w-3 flex-shrink-0 opacity-70" style={connColor ? { color: connColor } : undefined} />
               : tab.kind === 'function' ? <Braces className="h-3 w-3 flex-shrink-0 opacity-70" style={connColor ? { color: connColor } : undefined} />
               : <TerminalSquare className="h-3 w-3 flex-shrink-0 opacity-70" style={connColor ? { color: connColor } : undefined} />
             }
             <span className={cn('truncate max-w-[120px]', tab.kind === 'table' && 'font-mono')}>
-              {tab.kind !== 'table' && tab.originalSql !== undefined && tab.sql !== tab.originalSql && <span className="text-muted-foreground mr-0.5">*</span>}{tab.name}
+              {tab.kind === 'api'
+                ? tab.api?.dirty && <span className="text-muted-foreground mr-0.5">*</span>
+                : tab.kind !== 'table' && tab.originalSql !== undefined && tab.sql !== tab.originalSql && <span className="text-muted-foreground mr-0.5">*</span>}{tab.name}
             </span>
+            {tab.database && tab.database !== tabConn?.database && (
+              <span className="max-w-[80px] truncate rounded bg-surface-overlay px-1 font-mono text-[9px] text-text-muted">{tab.database}</span>
+            )}
             {tab.unreadChat > 0 && (
               <span className="w-1.5 h-1.5 rounded-full bg-destructive flex-shrink-0" />
             )}
@@ -677,7 +234,7 @@ function SortableTab({
           >
             <X className="h-3 w-3" />
           </button>
-        </div>
+        </div></Tip>
       </ContextMenuTrigger>
 
       <ContextMenuContent className="w-52">
@@ -717,6 +274,8 @@ function UnsavedChangesDialog({ onSave, onSaveNew }: { onSave: (tabId: string) =
     try {
       await onSave(tab.id)
       confirmClose('discard')
+    } catch {
+      // Not saved (the error is already shown): the tab stays open.
     } finally {
       setSaving(false)
     }
@@ -749,9 +308,8 @@ function UnsavedChangesDialog({ onSave, onSaveNew }: { onSave: (tabId: string) =
 }
 
 // ── Unified tab bar (query + table tabs together) ────────────────────────
-function UnifiedTabBar({ onSave, onSaveAs, onToggleCopilot, copilotOpen }: { onSave: () => void; onSaveAs: () => void; onToggleCopilot: () => void; copilotOpen: boolean }) {
+function UnifiedTabBar({ onSave, onSaveAs }: { onSave: () => void; onSaveAs: () => void }) {
   const { t } = useI18n()
-  const { data: copilotInfo } = useCopilotInfo()
   const { tabs, activeTabId, setActiveTab, addTab, closeTab, closeOthers, closeToLeft, closeToRight, closeAll, reorderTabs, executeQuery, executeSelection, selection, activeConnectionId } = useEditorStore()
   const activeTab = tabs.find((t) => t.id === activeTabId)
   const isRunning = activeTab?.result.status === 'running'
@@ -817,6 +375,14 @@ function UnifiedTabBar({ onSave, onSaveAs, onToggleCopilot, copilotOpen }: { onS
         {!activeConnectionId && (
           <span className="text-[11px] text-text-muted hidden sm:block mr-1">{t('editor.selectConnection')}</span>
         )}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button variant="ghost" size="sm" onClick={() => setHistoryOpen(true)} className="h-7 w-7 p-0" aria-label={t('history.title')}>
+              <History className="h-3.5 w-3.5" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{t('history.tooltip')}</TooltipContent>
+        </Tooltip>
         {(activeTab?.kind === 'query' || activeTab?.kind === 'function') && (
           <div className="flex items-center">
             <Tooltip>
@@ -848,6 +414,9 @@ function UnifiedTabBar({ onSave, onSaveAs, onToggleCopilot, copilotOpen }: { onS
             )}
           </div>
         )}
+        {activeTab?.kind === 'query' && <QueryBuilderButton />}
+        {activeTab?.kind === 'query' && <ExplainButton />}
+        {activeTab?.kind === 'query' && <ExplainQueryButton />}
         {(activeTab?.kind === 'query' || activeTab?.kind === 'function') && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -876,41 +445,6 @@ function UnifiedTabBar({ onSave, onSaveAs, onToggleCopilot, copilotOpen }: { onS
           </Tooltip>
         )}
 
-        {/* Copilot toggle */}
-        {copilotInfo?.enabled && <div className="w-px h-4 bg-border-subtle" />}
-        {copilotInfo?.enabled && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            {copilotOpen ? (
-              // Open: a quiet pressed pill — it says the copilot is there, and closes it.
-              <button
-                type="button"
-                onClick={onToggleCopilot}
-                aria-pressed
-                className="inline-flex h-7 items-center gap-1.5 rounded-full bg-violet-500/10 pl-2.5 pr-1.5 text-xs font-medium text-violet-300 ring-1 ring-inset ring-violet-500/25 transition-colors hover:bg-violet-500/15 [[data-theme=light]_&]:text-violet-700"
-              >
-                <CopilotStar size={14} />
-                <span className="hidden sm:inline">{t('copilot.ask')}</span>
-                <kbd className="hidden rounded-md bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] md:inline">{COPILOT_SHORTCUT}</kbd>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onToggleCopilot}
-                aria-pressed={false}
-                className="group inline-flex h-7 items-center rounded-full bg-gradient-to-r from-violet-500/70 via-fuchsia-400/60 to-primary/70 p-px shadow-[0_6px_20px_-10px_rgba(124,58,237,0.6)] transition-shadow hover:shadow-[0_8px_26px_-8px_rgba(124,58,237,0.7)]"
-              >
-                <span className="inline-flex h-full items-center gap-1.5 rounded-full bg-surface/95 pl-2.5 pr-1.5 text-xs font-medium text-foreground transition-colors group-hover:bg-surface/85">
-                  <CopilotStar size={14} className="transition-transform group-hover:rotate-12" />
-                  <span className="hidden sm:inline">{t('copilot.ask')}</span>
-                  <kbd className="hidden rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground md:inline">{COPILOT_SHORTCUT}</kbd>
-                </span>
-              </button>
-            )}
-          </TooltipTrigger>
-          <TooltipContent>{copilotOpen ? t('copilot.closeTooltip') : t('copilot.tooltip')} ({COPILOT_SHORTCUT})</TooltipContent>
-        </Tooltip>
-        )}
       </div>
     </div>
   )
@@ -1048,6 +582,11 @@ function UnifiedEditorArea({ onSaveNew, onSaveAs }: { onSaveNew: () => void; onS
     const tab = useEditorStore.getState().tabs.find((t) => t.id === tabId)
     if (!tab) return
 
+    if (tab.kind === 'api') {
+      if (!(await saveApiTab(tabId, qcRef.current, { saved: t('api.saved') }))) throw new Error('not saved')
+      return
+    }
+
     if (tab.kind === 'function') {
       const connId = tab.connectionId ?? activeConnectionId
       if (!connId || !tab.sql.trim()) return
@@ -1096,38 +635,21 @@ function UnifiedEditorArea({ onSaveNew, onSaveAs }: { onSaveNew: () => void; onS
     return () => window.removeEventListener('keydown', handler)
   }, [activeTab, activeTabId, activeConnectionId, handleSave, onSaveAs, reloadTab, closeTab, addTab])
 
-  const [copilotOpen, setCopilotOpen] = useState(false)
+  const { data: copilotInfo } = useCopilotInfo()
+  const copilotOpen = useCopilotStore((s) => s.open) && !!copilotInfo?.enabled
   const chatOpen = useEditorStore((s) => s.chatOpen)
   const setChatOpen = useEditorStore((s) => s.setChatOpen)
 
   useEffect(() => {
     if (chatOpen) setCopilotOpen(false)
   }, [chatOpen])
-
-  const { data: copilotInfo } = useCopilotInfo()
-  const toggleCopilot = useCallback(() => {
-    setCopilotOpen((o) => {
-      if (!o) setChatOpen(false)
-      return !o
-    })
-  }, [setChatOpen])
-
-  // Ctrl/⌘ + J: opens or closes the copilot, wherever the focus is.
   useEffect(() => {
-    if (!copilotInfo?.enabled) return
-    const handler = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') {
-        e.preventDefault()
-        toggleCopilot()
-      }
-    }
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [copilotInfo?.enabled, toggleCopilot])
+    if (copilotOpen) setChatOpen(false)
+  }, [copilotOpen, setChatOpen])
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
-      <UnifiedTabBar onSave={handleSave} onSaveAs={onSaveAs} onToggleCopilot={toggleCopilot} copilotOpen={copilotOpen} />
+      <UnifiedTabBar onSave={handleSave} onSaveAs={onSaveAs} />
 
       <div className="flex-1 min-h-0 overflow-hidden">
         <ResizablePanelGroup direction="horizontal" autoSaveId={(copilotOpen || chatOpen) ? 'dblumi-h-split' : 'dblumi-h'}>
@@ -1139,13 +661,13 @@ function UnifiedEditorArea({ onSaveNew, onSaveAs }: { onSaveNew: () => void; onS
                 </ResizablePanel>
                 <ResizableHandle withHandle />
                 <ResizablePanel defaultSize={50} minSize={15} id="results">
-                  <ResultsTable onOpenCopilot={() => { setCopilotOpen(true); setChatOpen(false) }} />
+                  <ResultsTable onOpenCopilot={() => setCopilotOpen(true)} />
                 </ResizablePanel>
               </ResizablePanelGroup>
             )}
 
             {activeTab?.kind === 'table' && (
-              <ResultsTable onOpenCopilot={() => { setCopilotOpen(true); setChatOpen(false) }} />
+              <ResultsTable onOpenCopilot={() => setCopilotOpen(true)} />
             )}
 
             {activeTab?.kind === 'function' && (
@@ -1155,10 +677,12 @@ function UnifiedEditorArea({ onSaveNew, onSaveAs }: { onSaveNew: () => void; onS
                 </ResizablePanel>
                 <ResizableHandle withHandle />
                 <ResizablePanel defaultSize={50} minSize={15} id="fn-results">
-                  <ResultsTable onOpenCopilot={() => { setCopilotOpen(true); setChatOpen(false) }} />
+                  <ResultsTable onOpenCopilot={() => setCopilotOpen(true)} />
                 </ResizablePanel>
               </ResizablePanelGroup>
             )}
+
+            {activeTab?.kind === 'api' && <ApiRequestEditor key={activeTab.id} tab={activeTab} />}
 
             {!activeTab && (
               <div className="flex items-center justify-center h-full text-muted-foreground text-sm">
@@ -1189,146 +713,72 @@ function UnifiedEditorArea({ onSaveNew, onSaveAs }: { onSaveNew: () => void; onS
   )
 }
 
-// ── Inner shell — needs useSidebar() which requires SidebarProvider ─────
-// ── Database switcher (shown below connection selector) ──────────────────
-function DatabaseSwitcher({ connectionId, driver }: { connectionId: string; driver?: string | undefined }) {
+// ── Copilot toggle, in the top bar ──────────────────────────────────────
+/** Opens or closes the copilot — also with Ctrl/⌘ J, wherever the focus is. `onOpen`: brings the editor, where it lives. */
+function CopilotToggle({ onOpen }: { onOpen: () => void }) {
   const { t } = useI18n()
-  // The API creates databases on PostgreSQL, MySQL and SQL Server only (Trino exposes
-  // catalogs, MongoDB creates a database on first write, Oracle/SQLite have no such notion).
-  const supportsCreateDatabase = driverCaps(driver as DbDriver | undefined).createDatabase
-  const qc = useQueryClient()
-  const [selectedDb, setSelectedDb] = useState<string>('')
-  const [dbSearch, setDbSearch] = useState('')
-  const [createOpen, setCreateOpen] = useState(false)
-  const [newDbName, setNewDbName] = useState('')
+  const { data: copilotInfo } = useCopilotInfo()
+  const enabled = !!copilotInfo?.enabled
+  const copilotOpen = useCopilotStore((s) => s.open) && enabled
+  const toggle = useCallback(() => {
+    const next = !useCopilotStore.getState().open
+    if (next) onOpen()
+    setCopilotOpen(next)
+  }, [onOpen])
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['databases', connectionId],
-    queryFn: () => connectionsApi.databases(connectionId),
-    staleTime: 60 * 1000,
-  })
+  // Caught before the editor (capture) and whatever the keyboard layout (`code`).
+  useEffect(() => {
+    if (!enabled) return
+    const handler = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.code === 'KeyJ' || e.key.toLowerCase() === 'j')) {
+        e.preventDefault()
+        e.stopPropagation()
+        toggle()
+      }
+    }
+    window.addEventListener('keydown', handler, true)
+    return () => window.removeEventListener('keydown', handler, true)
+  }, [enabled, toggle])
 
-  const handleSwitch = async (db: string) => {
-    if (db === selectedDb) return
-    await connectionsApi.switchDatabase(connectionId, db)
-    setSelectedDb(db)
-    setDbSearch('')
-    qc.invalidateQueries({ queryKey: ['schema', connectionId] })
-  }
-
-  const createMutation = useMutation({
-    mutationFn: (name: string) => connectionsApi.createDatabase(connectionId, name),
-    onSuccess: async (data) => {
-      await qc.invalidateQueries({ queryKey: ['databases', connectionId] })
-      await handleSwitch(data.name)
-      toast.success(t('db.createSuccess', { name: data.name }))
-      setCreateOpen(false)
-      setNewDbName('')
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : t('db.createError'))
-    },
-  })
-
-  const databases = data?.databases ?? []
-  const displayDb = selectedDb || databases[0] || 'default'
-  const lc = dbSearch.toLowerCase()
-  const filtered = lc ? databases.filter((db) => db.toLowerCase().includes(lc)) : databases
-
+  if (!enabled) return null
   return (
-    <div className="group-data-[collapsible=icon]:hidden px-3 pb-1">
-      <DropdownMenu onOpenChange={(open) => { if (!open) setDbSearch('') }}>
-        <DropdownMenuTrigger asChild>
-          <button className="w-full flex items-center gap-1.5 px-2 py-1 rounded-md text-xs text-muted-foreground hover:text-foreground hover:bg-sidebar-accent transition-colors">
-            <Database className="h-3 w-3 flex-shrink-0 opacity-50" />
-            <span className="font-mono truncate">{displayDb}</span>
-            <ChevronDown className="h-3 w-3 ml-auto flex-shrink-0 opacity-50" />
+    <TooltipProvider delayDuration={300}>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        {copilotOpen ? (
+          // Open: a quiet pressed pill — it says the copilot is there, and closes it.
+          <button
+            type="button"
+            onClick={toggle}
+            aria-pressed
+            className="inline-flex h-7 items-center gap-1.5 rounded-full bg-violet-500/10 pl-2.5 pr-1.5 text-xs font-medium text-violet-300 ring-1 ring-inset ring-violet-500/25 transition-colors hover:bg-violet-500/15 [[data-theme=light]_&]:text-violet-700"
+          >
+            <CopilotStar size={14} />
+            <span className="hidden sm:inline">{t('copilot.ask')}</span>
+            <kbd className="hidden rounded-md bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] md:inline">{COPILOT_SHORTCUT}</kbd>
           </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent className="w-56">
-          <div className="px-2 py-1.5">
-            <div className="relative">
-              <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-text-muted pointer-events-none" />
-              <Input
-                value={dbSearch}
-                onChange={(e) => setDbSearch(e.target.value)}
-                onKeyDown={(e) => e.stopPropagation()}
-                placeholder={t('conn.search')}
-                className="h-7 pl-7 pr-2 text-xs"
-                autoFocus
-              />
-            </div>
-          </div>
-          <div className="max-h-52 overflow-y-auto">
-            {isLoading && (
-              <>
-                <div className="px-2 py-2 text-xs text-muted-foreground flex items-center gap-2">
-                  <RefreshCw className="h-3 w-3 animate-spin" /> {t('common.loading')}
-                </div>
-                <div className="px-2 pb-2 space-y-1.5">
-                  {[...Array(4)].map((_, i) => (
-                    <Skeleton key={i} className="h-4 w-full" style={{ maxWidth: `${70 + ((i * 7) % 30)}%` }} />
-                  ))}
-                </div>
-              </>
-            )}
-            {filtered.map((db) => (
-              <DropdownMenuItem key={db} className="gap-2 text-xs font-mono cursor-pointer" onClick={() => handleSwitch(db)}>
-                {db}
-                {db === displayDb && <Check className="h-3 w-3 ml-auto text-primary" />}
-              </DropdownMenuItem>
-            ))}
-            {filtered.length === 0 && !isLoading && (
-              <div className="px-2 py-2 text-xs text-muted-foreground text-center">{t('table.noResults')}</div>
-            )}
-          </div>
-          {supportsCreateDatabase && (<>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              className="gap-2 text-xs cursor-pointer"
-              onClick={() => { setNewDbName(''); setCreateOpen(true) }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {t('db.createTooltip')}
-            </DropdownMenuItem>
-          </>)}
-        </DropdownMenuContent>
-      </DropdownMenu>
-
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="sm:max-w-xs bg-card border-border-subtle">
-          <DialogHeader>
-            <DialogTitle className="text-base">{t('db.createTitle')}</DialogTitle>
-          </DialogHeader>
-          <div className="py-2">
-            <Input
-              value={newDbName}
-              onChange={(e) => setNewDbName(e.target.value)}
-              placeholder={t('db.createPlaceholder')}
-              className="text-sm font-mono"
-              autoFocus
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && newDbName.trim()) createMutation.mutate(newDbName.trim())
-              }}
-            />
-          </div>
-          <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setCreateOpen(false)}>{t('common.cancel')}</Button>
-            <Button
-              size="sm"
-              disabled={!newDbName.trim() || createMutation.isPending}
-              onClick={() => createMutation.mutate(newDbName.trim())}
-            >
-              {createMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" /> : null}
-              {t('db.createConfirm')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </div>
+        ) : (
+          <button
+            type="button"
+            onClick={toggle}
+            aria-pressed={false}
+            className="group inline-flex h-7 items-center rounded-full bg-gradient-to-r from-violet-500/70 via-fuchsia-400/60 to-primary/70 p-px shadow-[0_6px_20px_-10px_rgba(124,58,237,0.6)] transition-shadow hover:shadow-[0_8px_26px_-8px_rgba(124,58,237,0.7)]"
+          >
+            <span className="inline-flex h-full items-center gap-1.5 rounded-full bg-surface/95 pl-2.5 pr-1.5 text-xs font-medium text-foreground transition-colors group-hover:bg-surface/85">
+              <CopilotStar size={14} className="transition-transform group-hover:rotate-12" />
+              <span className="hidden sm:inline">{t('copilot.ask')}</span>
+              <kbd className="hidden rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground md:inline">{COPILOT_SHORTCUT}</kbd>
+            </span>
+          </button>
+        )}
+      </TooltipTrigger>
+      <TooltipContent>{copilotOpen ? t('copilot.closeTooltip') : t('copilot.tooltip')} ({COPILOT_SHORTCUT})</TooltipContent>
+    </Tooltip>
+    </TooltipProvider>
   )
 }
 
+// ── Inner shell — needs useSidebar() which requires SidebarProvider ─────
 function AppShellInner({
   connections,
   page,
@@ -1347,6 +797,9 @@ function AppShellInner({
   setConnModalOpen: (v: boolean) => void
 }) {
   const { user, logout: rawLogout } = useAuthStore()
+  const canCreateConnection = can(user, 'create_connections')
+  const canTasks = !!user?.isAdmin
+  const adminAccess = adminAccessOf(user)
   const { activeConnectionId, setActiveConnection, setConnectionDrivers } = useEditorStore()
   // The editor store builds table queries, splits statements and writes grid
   // edits in the connection's own language: it needs every connection's driver.
@@ -1360,8 +813,18 @@ function AppShellInner({
   const preference = useThemeStore((s) => s.preference)
   const setTheme = useThemeStore((s) => s.setTheme)
   const [changePasswordOpen, setChangePasswordOpen] = useState(false)
-  const [importOpen, setImportOpen] = useState(false)
+  const [importTarget, setImportTarget] = useState<DbTarget | null>(null)
+  const activeDatabase = useEditorStore((s) => s.activeDatabase)
   const [syncOpen, setSyncOpen] = useState(false)
+  const [syncPreset, setSyncPreset] = useState<SyncPreset | null>(null)
+  // A tab opened or picked from the explorer brings the editor back over the overview or the administration.
+  const activeTabId = useEditorStore((s) => s.activeTabId)
+  const tabCount = useEditorStore((s) => s.tabs.length)
+  const tabsSeen = useRef(false)
+  useEffect(() => {
+    if (!tabsSeen.current) { tabsSeen.current = true; return }
+    setPage('sql-editor')
+  }, [activeTabId, tabCount, setPage])
   const qc = useQueryClient()
 
   const logout = useCallback(async () => {
@@ -1370,7 +833,6 @@ function AppShellInner({
     setActiveConnection(null)
   }, [rawLogout, qc, setActiveConnection])
 
-  const [connSearch, setConnSearch] = useState('')
   const [editingConn, setEditingConn] = useState<Connection | undefined>()
   const [deleteConfirmConn, setDeleteConfirmConn] = useState<Connection | null>(null)
 
@@ -1378,221 +840,31 @@ function AppShellInner({
     mutationFn: (id: string) => connectionsApi.delete(id),
     onSuccess: (_, id) => {
       qc.invalidateQueries({ queryKey: ['connections'] })
+      qc.invalidateQueries({ queryKey: ['api-collections'] })
+      // The tabs of a deleted API collection have nothing left to save into.
+      useEditorStore.getState().closeApiCollectionTabs(id)
       if (activeConnectionId === id) setActiveConnection(null)
       setDeleteConfirmConn(null)
     },
   })
 
-  const active = connections.find((c) => c.id === activeConnectionId)
-  const filteredConns = connSearch
-    ? connections.filter(
-        (c) =>
-          c.name.toLowerCase().includes(connSearch.toLowerCase()) ||
-          c.database?.toLowerCase().includes(connSearch.toLowerCase()),
-      )
-    : connections
-
   return (
     <>
       <Sidebar collapsible="icon">
-        {/* ═══ Header — Connection switcher ═══ */}
-        <SidebarHeader>
-          <SidebarMenu>
-            <SidebarMenuItem>
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <SidebarMenuButton
-                    size="lg"
-                    className="data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground"
-                  >
-                    {active ? (
-                      <>
-                        <DriverIcon driver={active.driver} environment={active.environment} />
-                        <div className="grid flex-1 text-left text-sm leading-tight">
-                          <span className="truncate font-semibold">
-                            {active.name}
-                          </span>
-                          <span className="flex items-center gap-1.5 truncate text-xs text-muted-foreground">
-                            {active.environment && <EnvBadge env={active.environment} />}
-                            {active.database}@{active.host}
-                          </span>
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <span className="flex h-6 w-6 items-center justify-center rounded-md bg-surface-overlay text-text-muted flex-shrink-0">
-                          <Database className="h-3.5 w-3.5" />
-                        </span>
-                        <div className="grid flex-1 text-left text-sm leading-tight">
-                          <span className="truncate font-semibold text-muted-foreground">
-                            {t('conn.none')}
-                          </span>
-                          <span className="truncate text-xs text-text-muted">
-                            {t('conn.selectOrCreate')}
-                          </span>
-                        </div>
-                      </>
-                    )}
-                    <ChevronsUpDown className="ml-auto flex-shrink-0" />
-                  </SidebarMenuButton>
-                </DropdownMenuTrigger>
-
-                <DropdownMenuContent
-                  className="w-[var(--radix-dropdown-menu-trigger-width)] min-w-56"
-                  align="start"
-                  sideOffset={4}
-                >
-                  {/* Search input */}
-                  {connections.length > 0 && (
-                    <div className="px-2 py-1.5">
-                      <div className="relative">
-                        <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-3 w-3 text-muted-foreground pointer-events-none" />
-                        <Input
-                          value={connSearch}
-                          onChange={(e) => setConnSearch(e.target.value)}
-                          onKeyDown={(e) => e.stopPropagation()}
-                          placeholder={t('conn.search')}
-                          className="h-7 pl-7 pr-2 text-xs"
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  <DropdownMenuLabel className="text-xs text-muted-foreground">
-                    {t('conn.label')}
-                  </DropdownMenuLabel>
-
-                  {filteredConns.map((conn) => (
-                    <div key={conn.id} className="group/conn relative">
-                      <DropdownMenuItem
-                        onClick={() => setActiveConnection(conn.id)}
-                        className={cn(
-                          'gap-2 cursor-pointer group-hover/conn:bg-black/20',
-                          conn.id === activeConnectionId && 'border border-primary/60',
-                        )}
-                      >
-                        <span className="flex-shrink-0">
-                          <DriverIcon driver={conn.driver} environment={conn.environment} />
-                        </span>
-                        <span className="flex-1 truncate text-sm">{conn.name}</span>
-                        {conn.environment && (
-                          <span className="ml-auto group-hover/conn:opacity-0 transition-opacity">
-                            <EnvBadge env={conn.environment} />
-                          </span>
-                        )}
-                      </DropdownMenuItem>
-                      {(conn.createdBy === user?.id || user?.role === 'admin') && (
-                        <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5 opacity-0 group-hover/conn:opacity-100 transition-opacity">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              setEditingConn(conn)
-                              setConnModalOpen(true)
-                            }}
-                            className="p-1 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition-colors"
-                          >
-                            <Pencil className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              setDeleteConfirmConn(conn)
-                            }}
-                            className="p-1 rounded hover:bg-destructive/10 text-muted-foreground hover:text-destructive transition-colors"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-
-                  {filteredConns.length === 0 && connSearch && (
-                    <div className="px-2 py-2 text-xs text-muted-foreground text-center">
-                      {t('conn.none')}
-                    </div>
-                  )}
-
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={() => setConnModalOpen(true)} className="gap-2 cursor-pointer">
-                    <Plus className="h-4 w-4" />
-                    <span className="text-sm">{t('conn.new')}</span>
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </SidebarMenuItem>
-          </SidebarMenu>
-        </SidebarHeader>
-
-        {/* ═══ Database switcher — only for server-level connections (no database configured) ═══ */}
-        {activeConnectionId && active && !active.database && (
-          <DatabaseSwitcher connectionId={activeConnectionId} driver={active.driver} />
-        )}
-
-        {/* ═══ Content — Navigation + inline schema/queries ═══ */}
         <SidebarContent className="overflow-hidden">
-          {/* Nav items */}
-          <SidebarGroup>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                {NAV_ITEMS.map((item) => (
-                  <SidebarMenuItem key={item.id}>
-                    <SidebarMenuButton
-                      isActive={page === item.id}
-                      onClick={() => setPage(item.id)}
-                      tooltip={t(item.labelKey)}
-                    >
-                      <item.icon />
-                      <span>{t(item.labelKey)}</span>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                ))}
-              </SidebarMenu>
+          <SidebarGroup className="flex-1 min-h-0 overflow-hidden p-0">
+            <SidebarGroupContent className="flex flex-col flex-1 min-h-0 overflow-hidden">
+              <DbExplorer
+                connections={connections}
+                onNewConnection={canCreateConnection ? () => { setEditingConn(undefined); setConnModalOpen(true) } : undefined}
+                onEditConnection={(conn) => { setEditingConn(conn); setConnModalOpen(true) }}
+                onDeleteConnection={setDeleteConfirmConn}
+                onImport={setImportTarget}
+                onSync={(preset) => { setSyncPreset(preset ?? null); setSyncOpen(true) }}
+                onOverview={(target) => { setActiveConnection(target.connectionId, target.database); setPage('overview') }}
+              />
             </SidebarGroupContent>
           </SidebarGroup>
-
-          {/* ── Tables: schema tree inline ── */}
-          {page === 'tables' && activeConnectionId && (
-            <SidebarGroup className="flex-1 min-h-0 overflow-hidden">
-              <SidebarGroupLabel className="group-data-[collapsible=icon]:hidden">
-                {t('common.schema')}
-              </SidebarGroupLabel>
-              <SidebarGroupContent className="flex flex-col flex-1 min-h-0 overflow-hidden">
-                <SchemaNav connectionId={activeConnectionId} onImport={() => setImportOpen(true)} onSync={() => setSyncOpen(true)} />
-              </SidebarGroupContent>
-            </SidebarGroup>
-          )}
-
-          {page === 'tables' && !activeConnectionId && (
-            <div className="group-data-[collapsible=icon]:hidden px-4 py-3 text-xs text-text-muted">
-              {t('editor.selectConnection')}
-            </div>
-          )}
-
-          {/* ── SQL Editor: saved queries inline ── */}
-          {page === 'sql-editor' && (
-            <SidebarGroup className="flex-1 min-h-0 overflow-hidden">
-              <SidebarGroupLabel className="group-data-[collapsible=icon]:hidden flex items-center justify-between">
-                {t('sq.title')}
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      onClick={() => useEditorStore.getState().addTab()}
-                      className="h-4 w-4 flex items-center justify-center rounded hover:bg-sidebar-accent text-sidebar-foreground/70 hover:text-sidebar-foreground transition-colors"
-                    >
-                      <Plus className="h-3 w-3" />
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="right">{t('tab.new')}</TooltipContent>
-                </Tooltip>
-              </SidebarGroupLabel>
-              <SidebarGroupContent className="flex flex-col flex-1 min-h-0 overflow-hidden">
-                <SavedQueriesPanel />
-              </SidebarGroupContent>
-            </SidebarGroup>
-          )}
         </SidebarContent>
 
         {/* ═══ Footer — User ═══ */}
@@ -1623,8 +895,25 @@ function AppShellInner({
                 >
                   <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
                     <div>{user?.email}</div>
-                    <div className="text-[10px] text-text-muted mt-0.5">{t(`user.role.${user?.role ?? 'viewer'}` as 'user.role.admin')}</div>
+                    <div className="text-[10px] text-text-muted mt-0.5 truncate">{userGroupsLabel(user, t)}</div>
                   </DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  {canTasks && (
+                    <DropdownMenuItem onClick={() => openTasks()} className="gap-2 cursor-pointer">
+                      <CalendarClock className="h-4 w-4" />
+                      {t('tasks.title')}
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem onClick={() => { selectIntegrations({ kind: 'tokens' }); setPage('integrations') }} className="gap-2 cursor-pointer">
+                    <Webhook className="h-4 w-4" />
+                    {t('integrations.title')}
+                  </DropdownMenuItem>
+                  {adminAccess.any && (
+                    <DropdownMenuItem onClick={() => setPage('admin')} className="gap-2 cursor-pointer">
+                      <Settings2 className="h-4 w-4" />
+                      {t('admin.title')}
+                    </DropdownMenuItem>
+                  )}
                   <DropdownMenuSeparator />
                   <DropdownMenuSub>
                     <DropdownMenuSubTrigger className="gap-2 cursor-pointer">
@@ -1671,12 +960,6 @@ function AppShellInner({
                       {t('auth.changePassword.title')}
                     </DropdownMenuItem>
                   )}
-                  {user?.role === 'admin' && (
-                    <DropdownMenuItem onClick={() => setPage('admin')} className="gap-2 cursor-pointer">
-                      <Settings2 className="h-4 w-4" />
-                      {t('admin.title')}
-                    </DropdownMenuItem>
-                  )}
                   <DropdownMenuSeparator />
                   <DropdownMenuItem onClick={logout} className="gap-2 cursor-pointer">
                     <LogOut className="h-4 w-4" />
@@ -1698,13 +981,20 @@ function AppShellInner({
         <header className="flex items-center h-10 px-3 gap-2 border-b border-border-subtle flex-shrink-0">
           <SidebarTrigger className="-ml-1" />
           <Separator orientation="vertical" className="h-4" />
-          <img src={theme === 'light' ? logoLight : logoDark} alt="dblumi" className="h-5" />
+          <button type="button" onClick={() => setPage('sql-editor')} aria-label={t('nav.sqlEditor')} className="rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+            <img src={theme === 'light' ? logoLight : logoDark} alt="dblumi" className="h-5" />
+          </button>
+          <div className="ml-auto flex items-center">
+            <CopilotToggle onOpen={() => setPage('sql-editor')} />
+          </div>
         </header>
 
         {/* Page content */}
         <div className="flex-1 min-h-0 min-w-0 overflow-hidden">
-          {page === 'admin' && user?.role === 'admin' ? (
+          {page === 'admin' && adminAccess.any ? (
             <AdminPage />
+          ) : page === 'integrations' ? (
+            <IntegrationsPage onClose={() => setPage('sql-editor')} />
           ) : page === 'overview' ? (
             <OverviewPage onNavigate={setPage} />
           ) : (
@@ -1716,17 +1006,20 @@ function AppShellInner({
 
         {/* Command palette */}
         <CommandPalette
-          connections={connections}
           onSaveNew={() => setSaveOpen(true)}
           onSaveAs={() => setSaveOpen(true)}
-          onNewConnection={() => setConnModalOpen(true)}
-          onImport={() => setImportOpen(true)}
-          onSync={() => setSyncOpen(true)}
+          onNewConnection={canCreateConnection ? () => setConnModalOpen(true) : undefined}
+          onImport={() => { if (activeConnectionId) setImportTarget({ connectionId: activeConnectionId, database: activeDatabase }) }}
+          onSync={() => { setSyncPreset(null); setSyncOpen(true) }}
           setPage={setPage}
+          canAdmin={adminAccess.any}
+          canTasks={canTasks}
         />
+        <QueryHistoryPanel connections={connections} onOpenEditor={() => setPage('sql-editor')} />
 
         {/* Modals */}
         <GuardrailModal />
+        <QueryBuilderHost />
         {saveOpen && <SaveQueryModal onClose={() => setSaveOpen(false)} />}
         <ConnectionModal
           key={editingConn?.id ?? 'new'}
@@ -1734,17 +1027,22 @@ function AppShellInner({
           onClose={() => { setConnModalOpen(false); setEditingConn(undefined) }}
           editing={editingConn}
         />
-        {activeConnectionId && (
+        <ApiDialogsHost />
+        {importTarget && (
           <ImportDialog
-            open={importOpen}
-            onOpenChange={setImportOpen}
-            connectionId={activeConnectionId}
+            open
+            onOpenChange={(o) => { if (!o) setImportTarget(null) }}
+            connectionId={importTarget.connectionId}
+            database={importTarget.database ?? null}
             onComplete={() => {
-              qc.invalidateQueries({ queryKey: ['schema', activeConnectionId] })
+              qc.invalidateQueries({ queryKey: ['schema', importTarget.connectionId] })
             }}
           />
         )}
-        <SyncDialog open={syncOpen} onOpenChange={setSyncOpen} />
+        <SyncDialog open={syncOpen} onOpenChange={setSyncOpen} preset={syncPreset} />
+        <CompareDialog />
+        <ScheduledTasksDialog />
+        <AiGenerateDialog />
 
         {/* Delete connection confirmation */}
         <Dialog open={deleteConfirmConn !== null} onOpenChange={(o) => { if (!o) setDeleteConfirmConn(null) }}>
@@ -1789,6 +1087,12 @@ export function AppShell() {
     queryFn: connectionsApi.list,
   })
   const connections = data?.connections ?? []
+
+  // The connection restored from the last visit may have been deleted or unshared since.
+  useEffect(() => {
+    const { activeConnectionId, setActiveConnection } = useEditorStore.getState()
+    if (data && activeConnectionId && !data.connections.some((c) => c.id === activeConnectionId)) setActiveConnection(null)
+  }, [data])
 
   return (
     <SidebarProvider>

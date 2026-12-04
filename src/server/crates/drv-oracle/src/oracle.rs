@@ -659,6 +659,15 @@ impl DriverPool for OraclePool {
         on_conn!(self, |c| function_on(&c, name).await)
     }
 
+    async fn table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        _target: Option<&str>,
+    ) -> DriverResult<dblumi_driver::structure::TableStructure> {
+        on_conn!(self, |c| crate::structure::table_structure(&c, schema, table).await)
+    }
+
     /// Schemas (users) visible to the connected user.
     async fn list_databases(&self, _target: Option<&str>) -> DriverResult<Vec<String>> {
         on_conn!(self, |c| c.query("SELECT USERNAME FROM ALL_USERS ORDER BY USERNAME", &[], false).await.map(|out| {

@@ -2,6 +2,7 @@
 //! `routes/saved-queries.ts`, its services and `collab/` of the Node API.
 
 pub mod collab;
+pub mod folders;
 pub mod routes;
 pub mod service;
 pub mod validate;
@@ -9,7 +10,7 @@ pub mod validate;
 use std::sync::Arc;
 
 use axum::{
-    routing::{any, get, patch},
+    routing::{any, get, patch, put},
     Extension, Router,
 };
 use dblumi_base::AppState;
@@ -27,6 +28,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/saved-queries/{id}/versions", get(versions).fallback(not_found))
         .route("/api/v1/saved-queries/{id}/versions/{version_id}", patch(update_label).fallback(not_found))
         .route("/api/v1/saved-queries/{id}/messages", get(messages).fallback(not_found))
+        .route("/api/v1/connection-folders", get(folders::list).post(folders::create).fallback(not_found))
+        .route(
+            "/api/v1/connection-folders/{id}",
+            patch(folders::update).delete(folders::delete).fallback(not_found),
+        )
+        .route("/api/v1/connection-folders/items/{connection_id}", put(folders::place).fallback(not_found))
         .route("/ws/collab/{query_id}", any(collab::collab_socket))
         .layer(Extension(Arc::new(collab::Hub::default())))
 }

@@ -24,10 +24,14 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
+import { Tip } from './tooltip'
 
 const SIDEBAR_COOKIE_NAME = "sidebar_state"
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7
-const SIDEBAR_WIDTH = "16rem"
+const SIDEBAR_WIDTH = 256
+const SIDEBAR_WIDTH_MIN = 200
+const SIDEBAR_WIDTH_MAX = 640
+const SIDEBAR_WIDTH_KEY = "dblumi.sidebar.width"
 const SIDEBAR_WIDTH_MOBILE = "18rem"
 const SIDEBAR_WIDTH_ICON = "3rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
@@ -40,9 +44,15 @@ type SidebarContextProps = {
   setOpenMobile: (open: boolean) => void
   isMobile: boolean
   toggleSidebar: () => void
+  width: number
+  setWidth: (width: number) => void
 }
 
 const SidebarContext = React.createContext<SidebarContextProps | null>(null)
+
+function clampWidth(w: number) {
+  return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(w)))
+}
 
 function useSidebar() {
   const context = React.useContext(SidebarContext)
@@ -67,6 +77,15 @@ function SidebarProvider({
 }) {
   const isMobile = useIsMobile()
   const [openMobile, setOpenMobile] = React.useState(false)
+
+  const [width, _setWidth] = React.useState(() => {
+    const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY))
+    return saved ? clampWidth(saved) : SIDEBAR_WIDTH
+  })
+  const setWidth = React.useCallback((w: number) => _setWidth(clampWidth(w)), [])
+  React.useEffect(() => {
+    try { localStorage.setItem(SIDEBAR_WIDTH_KEY, String(width)) } catch { /* private mode */ }
+  }, [width])
 
   const [_open, _setOpen] = React.useState(defaultOpen)
   const open = openProp ?? _open
@@ -112,8 +131,10 @@ function SidebarProvider({
       openMobile,
       setOpenMobile,
       toggleSidebar,
+      width,
+      setWidth,
     }),
-    [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar]
+    [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar, width, setWidth]
   )
 
   return (
@@ -123,7 +144,7 @@ function SidebarProvider({
           data-slot="sidebar-wrapper"
           style={
             {
-              "--sidebar-width": SIDEBAR_WIDTH,
+              "--sidebar-width": `${width}px`,
               "--sidebar-width-icon": SIDEBAR_WIDTH_ICON,
               ...style,
             } as React.CSSProperties
@@ -266,19 +287,52 @@ function SidebarTrigger({
   )
 }
 
+/** Click: collapse or expand. Drag (expanded): resize. */
 function SidebarRail({ className, ...props }: React.ComponentProps<"button">) {
-  const { toggleSidebar } = useSidebar()
+  const { toggleSidebar, state, width, setWidth } = useSidebar()
+  const dragged = React.useRef(false)
+
+  const onPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    dragged.current = false
+    if (e.button !== 0 || state !== "expanded") return
+    const side = e.currentTarget.closest("[data-side]")?.getAttribute("data-side")
+    const sign = side === "right" ? -1 : 1
+    const startX = e.clientX
+    const startWidth = width
+    const root = document.documentElement
+    const move = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startX) * sign
+      if (!dragged.current && Math.abs(dx) < 3) return
+      if (!dragged.current) {
+        dragged.current = true
+        root.classList.add("sidebar-resizing")
+      }
+      setWidth(startWidth + dx)
+    }
+    const up = () => {
+      root.classList.remove("sidebar-resizing")
+      window.removeEventListener("pointermove", move)
+      window.removeEventListener("pointerup", up)
+    }
+    window.addEventListener("pointermove", move)
+    window.addEventListener("pointerup", up)
+  }
+
   return (
-    <button
+    <Tip label="Toggle Sidebar"><button
       data-sidebar="rail"
       data-slot="sidebar-rail"
       aria-label="Toggle Sidebar"
       tabIndex={-1}
-      onClick={toggleSidebar}
-      title="Toggle Sidebar"
+      onPointerDown={onPointerDown}
+      onClick={() => {
+        if (dragged.current) dragged.current = false
+        else toggleSidebar()
+      }}
       className={cn(
         "absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-all ease-linear group-data-[side=left]:-right-4 group-data-[side=right]:left-0 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border sm:flex",
-        "in-data-[side=left]:cursor-w-resize in-data-[side=right]:cursor-e-resize",
+        "cursor-col-resize",
+        "after:transition-colors hover:after:bg-primary/50",
         "[[data-side=left][data-state=collapsed]_&]:cursor-e-resize [[data-side=right][data-state=collapsed]_&]:cursor-w-resize",
         "group-data-[collapsible=offcanvas]:translate-x-0 group-data-[collapsible=offcanvas]:after:left-full hover:group-data-[collapsible=offcanvas]:bg-sidebar",
         "[[data-side=left][data-collapsible=offcanvas]_&]:-right-2",
@@ -286,7 +340,7 @@ function SidebarRail({ className, ...props }: React.ComponentProps<"button">) {
         className
       )}
       {...props}
-    />
+    /></Tip>
   )
 }
 

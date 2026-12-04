@@ -19,6 +19,7 @@ type Props = { onSwitchToRegister: () => void }
 
 export function LoginPage({ onSwitchToRegister }: Props) {
   const login = useAuthStore((s) => s.login)
+  const sessionExpired = useAuthStore((s) => s.sessionExpired)
   const { t } = useI18n()
   const theme = useThemeStore((s) => s.theme)
   const logoSvg = theme === 'light' ? logoLight : logoDark
@@ -290,6 +291,9 @@ export function LoginPage({ onSwitchToRegister }: Props) {
         </div>
         <div className="rounded-xl border border-border-subtle bg-card p-6 shadow-2xl shadow-black/40">
           <form onSubmit={handleSubmit} className="space-y-4">
+            {sessionExpired && !error && (
+              <div className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">{t('auth.sessionExpired')}</div>
+            )}
             <div className="space-y-2">
               <Label htmlFor="email">{t('auth.login.email')}</Label>
               <Input id="email" type="email" placeholder="dev@company.com" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus autoComplete="email" />

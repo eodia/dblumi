@@ -1,12 +1,13 @@
 // src/web/src/components/overview/QuickAccessCard.tsx
 import { useMemo, useState, useCallback, useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { connectionsApi, type SchemaTable } from '@/api/connections'
+import { connectionsApi, type SchemaTable, schemaQuery, isViewType } from '@/api/connections'
 import { useEditorStore } from '@/stores/editor.store'
 import { useI18n } from '@/i18n'
 import { Table2, Eye, Star, Search } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import { envIconClass } from '@/components/ui/driver-icon'
+import { Tip } from '@/components/ui/tooltip'
 
 type Props = { connectionId: string; environment?: string | null; onNavigate: (page: 'sql-editor' | 'tables') => void }
 
@@ -49,9 +50,10 @@ export function QuickAccessCard({ connectionId, environment, onNavigate }: Props
   const { favs, toggle } = useTableFavs(connectionId)
   const visits = useVisitCounts(connectionId)
 
+  const activeDatabase = useEditorStore((s) => s.activeDatabase)
+
   const { data: schema } = useQuery({
-    queryKey: ['schema', connectionId],
-    queryFn: () => connectionsApi.schema(connectionId),
+    ...schemaQuery(connectionId, activeDatabase),
     staleTime: 5 * 60_000,
     retry: 1,
   })
@@ -91,7 +93,7 @@ export function QuickAccessCard({ connectionId, environment, onNavigate }: Props
                 onClick={() => { openTable(table.name); onNavigate('sql-editor') }}
                 className="flex-1 text-left flex items-center gap-2 rounded px-2 py-1.5 hover:bg-surface-raised transition-colors min-w-0"
               >
-                {table.type === 'view'
+                {isViewType(table.type)
                   ? <Eye className={`h-3 w-3 flex-shrink-0 ${envIconClass(environment)}`} />
                   : <Table2 className={`h-3 w-3 flex-shrink-0 ${envIconClass(environment)}`} />
                 }
@@ -100,16 +102,15 @@ export function QuickAccessCard({ connectionId, environment, onNavigate }: Props
                   <span className="text-[10px] text-muted-foreground flex-shrink-0">{table.visitCount}×</span>
                 )}
               </button>
-              <button
+              <Tip label={table.fav ? t('overview.unpin') : t('overview.pin')}><button aria-label={table.fav ? t('overview.unpin') : t('overview.pin')}
                 type="button"
                 onClick={() => toggle(table.name)}
                 className={`p-1 rounded hover:bg-surface-raised flex-shrink-0 transition-colors ${
                   table.fav ? 'text-amber-400' : 'text-muted-foreground hover:text-amber-400'
                 }`}
-                title={table.fav ? t('overview.unpin') : t('overview.pin')}
               >
                 <Star className={`h-3 w-3 ${table.fav ? 'fill-current' : ''}`} />
-              </button>
+              </button></Tip>
             </li>
           ))}
           {!showAll && tables.length > PAGE_SIZE && (

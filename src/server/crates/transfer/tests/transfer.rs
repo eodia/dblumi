@@ -48,11 +48,12 @@ async fn setup(name: &str) -> Ctx {
             c.execute(
                 "INSERT INTO users (id, email, name, role) VALUES (?, ?, ?, ?)",
                 params![uid.as_str(), "t@example.com", "User", "admin"],
-            )
+            )?;
+            dblumi_base::decide::grant_legacy_role(c, &uid, "admin")
         })
         .await
         .unwrap();
-    let token = jwt::sign(&state.config.jwt_secret, &id, "t@example.com", "admin", Utc::now());
+    let token = jwt::sign(&state.config.jwt_secret, &id, "t@example.com", Utc::now());
     Ctx { app, dir, token, pools: vec![] }
 }
 
@@ -311,5 +312,69 @@ async fn pg_import_and_sync() {
     for t in [&src, &dst] {
         pg_run(&ctx, &id, &format!("DROP TABLE IF EXISTS \"{t}\"")).await;
     }
+    ctx.finish().await;
+}
+
+#[tokio::test]
+async fn generates_and_inserts_rows_without_ai() {
+    let mut ctx = setup("ai-generate").await;
+    let file = ctx.dir.join("gen.db").to_string_lossy().to_string();
+    let conn = sqlite::open(&file).unwrap();
+    conn.execute(
+        "CREATE TABLE countries (id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO countries (id, name) VALUES (10, 'France'), (20, 'Spain');
+         CREATE TABLE people (id INTEGER PRIMARY KEY, email VARCHAR(60) NOT NULL UNIQUE,
+           country_id INTEGER NOT NULL REFERENCES countries(id), born DATE, active BOOLEAN);
+         INSERT INTO people (email, country_id) VALUES ('taken@example.com', 10);",
+    )
+    .unwrap();
+    drop(conn);
+    let id = ctx.connection(json!({ "name": "Gen", "driver": "sqlite", "filePath": file })).await;
+
+    let (status, _) = ctx
+        .call("/api/v1/transfer/ai-generate", json!({ "connectionId": id, "table": "people", "rowCount": 5000 }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = ctx
+        .call("/api/v1/transfer/ai-generate", json!({ "connectionId": id, "table": "nope", "rowCount": 5 }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let events = ctx
+        .events("/api/v1/transfer/ai-generate", json!({ "connectionId": id, "table": "people", "rowCount": 40 }))
+        .await;
+    let (event, done) = events.last().unwrap();
+    assert_eq!(event, "done", "{events:?}");
+    assert_eq!(done["ai"], json!(false));
+    assert_eq!(done["columns"], json!(["email", "country_id", "born", "active"]));
+    let rows = done["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 40);
+    assert!(rows.iter().all(|r| r[1] == json!(10) || r[1] == json!(20)));
+    assert!(done["sql"].as_str().unwrap().starts_with("INSERT INTO \"people\" (\"email\", \"country_id\", \"born\", \"active\") VALUES"));
+
+    let (status, res) = ctx
+        .call(
+            "/api/v1/transfer/ai-generate/insert",
+            json!({ "connectionId": id, "table": "people", "columns": done["columns"], "rows": rows }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["inserted"], json!(40));
+
+    // A duplicate of an existing unique value rolls the whole insert back.
+    let (status, _) = ctx
+        .call(
+            "/api/v1/transfer/ai-generate/insert",
+            json!({ "connectionId": id, "table": "people", "columns": ["email", "country_id"],
+                    "rows": [["new@example.com", 10], ["taken@example.com", 10]] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let conn = sqlite::open(&file).unwrap();
+    let mut stmt = conn.prepare("SELECT COUNT(*) FROM people").unwrap();
+    stmt.next().unwrap();
+    assert_eq!(stmt.read::<i64, _>(0).unwrap(), 41);
+    drop(stmt);
+    drop(conn);
     ctx.finish().await;
 }

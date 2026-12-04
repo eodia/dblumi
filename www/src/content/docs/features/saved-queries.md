@@ -10,9 +10,9 @@ Save, organize, and share SQL queries across your team.
 
 In the SQL editor, click **Save** (or `Ctrl+S`). Give your query a name and optionally assign it to a folder.
 
-## Folders
+## In the explorer
 
-Organize queries in nested folders. Drag and drop to reorder within a folder.
+Saved queries appear in the explorer, under the database they run on. Their context menu opens, renames, duplicates, shares or deletes them, and shows their timeline.
 
 ## Pinning
 

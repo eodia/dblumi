@@ -21,7 +21,7 @@ type Props = { onClose: () => void }
 export function SaveQueryModal({ onClose }: Props) {
   const { t } = useI18n()
   const qc = useQueryClient()
-  const { tabs, activeTabId, activeConnectionId, loadQuery, setSavedQueryId } = useEditorStore()
+  const { tabs, activeTabId, activeConnectionId, activeDatabase, loadQuery, setSavedQueryId } = useEditorStore()
   const sql = tabs.find((t) => t.id === activeTabId)?.sql ?? ''
 
   const [name, setName] = useState('')
@@ -32,6 +32,7 @@ export function SaveQueryModal({ onClose }: Props) {
       const payload: Parameters<typeof savedQueriesApi.create>[0] = { name, sql }
       if (description) payload.description = description
       if (activeConnectionId) payload.connectionId = activeConnectionId
+      if (activeConnectionId && activeDatabase) payload.database = activeDatabase
       return savedQueriesApi.create(payload)
     },
     onSuccess: (data) => {

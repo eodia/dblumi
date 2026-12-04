@@ -20,6 +20,7 @@
 mod error;
 pub mod format;
 mod pool;
+mod structure;
 pub mod value;
 
 use std::any::Any;
@@ -303,12 +304,26 @@ impl DriverPool for MysqlPool {
         on_conn!(self, |c| function_on(&mut c, name).await)
     }
 
+    async fn table_structure(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+        _target: Option<&str>,
+    ) -> DriverResult<dblumi_driver::structure::TableStructure> {
+        on_conn!(self, |c| structure::table_structure(&mut c, schema, table).await)
+    }
+
     async fn list_databases(&self, _target: Option<&str>) -> DriverResult<Vec<String>> {
         on_conn!(self, |c| c.query("SHOW DATABASES").await.map(|out| database_names(&out.rows)))
     }
 
     async fn create_database(&self, name: &str) -> DriverResult<()> {
         let sql = format!("CREATE DATABASE {}", quote_ident(KIND, name));
+        on_conn!(self, |c| c.query(&sql).await.map(|_| ()))
+    }
+
+    async fn drop_database(&self, name: &str) -> DriverResult<()> {
+        let sql = format!("DROP DATABASE {}", quote_ident(KIND, name));
         on_conn!(self, |c| c.query(&sql).await.map(|_| ()))
     }
 

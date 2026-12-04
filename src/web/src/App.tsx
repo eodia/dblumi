@@ -39,6 +39,17 @@ export function App() {
     hydrate()
   }, [hydrate])
 
+  // A session may expire while the tab sits in the background: checked on return.
+  useEffect(() => {
+    const check = () => { if (document.visibilityState === 'visible') void useAuthStore.getState().checkSession() }
+    document.addEventListener('visibilitychange', check)
+    window.addEventListener('focus', check)
+    return () => {
+      document.removeEventListener('visibilitychange', check)
+      window.removeEventListener('focus', check)
+    }
+  }, [])
+
   // Sync theme with OS preference when set to "system"
   useEffect(() => {
     const mql = window.matchMedia('(prefers-color-scheme: light)')

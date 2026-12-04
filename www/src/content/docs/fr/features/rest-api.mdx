@@ -1,0 +1,264 @@
+---
+title: API REST
+description: L’API REST /api/v1 de dblumi — jetons d’intégration (dbl_…), Swagger UI et OpenAPI, groupes d’endpoints, exemples en curl, JavaScript et Python, erreurs, et lancement des collections d’API depuis une CI.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+Tout ce que fait l’interface de dblumi passe par son **API REST**. Un script, un pipeline de CI, un outil de reporting ou votre propre application l’appellent de la même façon, avec les droits de l’utilisateur derrière le jeton qu’ils présentent.
+
+| Adresse | Rôle |
+|---|---|
+| `https://votre-dblumi/api/v1/…` | l’API elle-même |
+| `/api/docs` | le **Swagger UI** interactif : parcourir les endpoints et leurs schémas, et les essayer |
+| `/api/docs/openapi.json` | la spécification **OpenAPI 3.0**, pour générer un client (TypeScript, Python, Go, Java…) ou l’importer dans un outil |
+| `/api/health` | `{ "ok": true }` quand le serveur répond, sans authentification |
+
+Dans l’application, **menu utilisateur › API et MCP** réunit vos jetons d’intégration et la même référence, prête à essayer.
+
+![Documentation interactive Swagger de l’API](/dblumi/images/feature-swagger.png)
+
+## L’authentification
+
+### Les jetons d’intégration
+
+Pour les scripts, la CI et les intégrations, utilisez un **jeton d’intégration**. Il commence par `dbl_` et se passe dans l’en-tête `Authorization` :
+
+```bash
+curl https://votre-dblumi/api/v1/auth/me \
+  -H "Authorization: Bearer $DBLUMI_TOKEN"
+```
+
+Il se crée depuis **menu utilisateur › API et MCP**, avec :
+
+- un **nom**, qui dit où il sert (« Export nocturne », « GitHub Actions ») ;
+- ses **surfaces** : **API REST**, **MCP**, ou les deux. Un jeton n’est accepté que sur les surfaces choisies à sa création : un jeton réservé au MCP est refusé par l’API REST (`403`), et inversement ;
+- une **expiration** : 30, 90 ou 365 jours, ou jamais.
+
+Le jeton n’est **affiché qu’une fois** : dblumi n’en garde que l’empreinte SHA-256 et les 12 premiers caractères, pour le distinguer dans la liste. La liste indique aussi sa **dernière utilisation** (mise à jour au plus une fois par minute) ; **Révoquer** coupe l’accès dès l’appel suivant.
+
+:::caution[Un jeton porte vos droits]
+Un jeton agit comme son propriétaire, ni plus ni moins : mêmes groupes, mêmes connexions, mêmes [droits](/dblumi/fr/features/permissions/), jusqu’au masquage des colonnes et au filtrage des lignes. Rangez-le comme un mot de passe — dans un gestionnaire de secrets ou les secrets de votre CI, jamais dans un dépôt.
+:::
+
+Un jeton ne peut ni créer ni révoquer de jeton (`403`) : il faut pour cela une session ouverte. Supprimer l’utilisateur supprime ses jetons.
+
+Les jetons se gèrent aussi par l’API, depuis une session :
+
+| Endpoint | Rôle |
+|---|---|
+| `GET /api/v1/me/tokens` | vos jetons : `id`, `name`, `prefix`, `surfaces`, `createdAt`, `lastUsedAt`, `expiresAt`, `expired` |
+| `POST /api/v1/me/tokens` | en créer un : `{ "name": "CI", "surfaces": ["api"], "expiresDays": 90 }` (`expiresDays` de 1 à 3650, ou `null` pour jamais) → `201 { "id", "token" }` |
+| `DELETE /api/v1/me/tokens/{id}` | en révoquer un → `204` |
+
+### Le jeton de session
+
+L’interface, elle, utilise une session : `POST /api/v1/auth/login` avec `{ "email", "password" }` renvoie un JWT (`token`) et le pose en cookie HttpOnly. Il fonctionne aussi en `Authorization: Bearer …`, mais il expire avec la session et il est révoqué à la déconnexion ou au changement de mot de passe : préférez un jeton d’intégration pour tout ce qui est automatisé — c’est d’ailleurs la seule possibilité pour un compte qui se connecte par SSO, sans mot de passe.
+
+:::tip[Essayer dans le Swagger UI]
+Dans `/api/docs`, cliquez sur **Authorize** et collez un jeton `dbl_…` (sans `Bearer`) : chaque **Try it out** s’exécute alors en votre nom.
+:::
+
+## Exemples
+
+Lister vos connexions :
+
+<Tabs syncKey="lang">
+<TabItem label="curl">
+
+```bash
+curl https://votre-dblumi/api/v1/connections \
+  -H "Authorization: Bearer $DBLUMI_TOKEN"
+```
+
+</TabItem>
+<TabItem label="JavaScript">
+
+```js
+const res = await fetch('https://votre-dblumi/api/v1/connections', {
+  headers: { Authorization: `Bearer ${process.env.DBLUMI_TOKEN}` },
+})
+if (!res.ok) throw new Error(`${res.status} ${(await res.json()).title}`)
+const { connections } = await res.json()
+console.log(connections.map((c) => `${c.id}  ${c.name} (${c.driver})`).join('\n'))
+```
+
+</TabItem>
+<TabItem label="Python">
+
+```python
+import os, requests
+
+res = requests.get(
+    "https://votre-dblumi/api/v1/connections",
+    headers={"Authorization": f"Bearer {os.environ['DBLUMI_TOKEN']}"},
+)
+res.raise_for_status()
+for c in res.json()["connections"]:
+    print(c["id"], c["name"], c["driver"])
+```
+
+</TabItem>
+</Tabs>
+
+### Exécuter une requête
+
+`POST /api/v1/query` exécute une instruction (ou une commande mongosh sur MongoDB) sur une connexion, sous vos droits et les [garde-fous](/dblumi/fr/features/sql-editor/#garde-fous-de-securite). Son corps :
+
+| Champ | Rôle |
+|---|---|
+| `connectionId` | la connexion (obligatoire) |
+| `sql` | l’instruction (obligatoire, 100 000 caractères au plus) |
+| `database` | une autre base du même serveur (facultatif) |
+| `limit`, `offset` | les lignes renvoyées : `limit` de 1 à 10 000 (1 000 par défaut), `offset` à partir de 0 |
+| `sort` | `[{ "column": "nom", "direction": "asc" }]`, appliqué par-dessus l’instruction |
+| `force` | `true` pour confirmer une instruction signalée par les garde-fous |
+
+La réponse est un flux **Server-Sent Events** : `columns` (la liste des colonnes), puis `rows` (des lots de 100 lignes), puis `done` (`rowCount`, `durationMs`) — ou `error` (`message`, `detail`).
+
+<Tabs syncKey="lang">
+<TabItem label="curl">
+
+```bash
+curl -N https://votre-dblumi/api/v1/query \
+  -H "Authorization: Bearer $DBLUMI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"connectionId": "<id de la connexion>", "sql": "SELECT id, email FROM users ORDER BY id", "limit": 50}'
+```
+
+```text
+event: columns
+data: [{"name":"id","type":"int4"},{"name":"email","type":"text"}]
+
+event: rows
+data: [{"id":1,"email":"ada@exemple.fr"},…]
+
+event: done
+data: {"rowCount":50,"durationMs":12}
+```
+
+</TabItem>
+<TabItem label="JavaScript">
+
+```js
+async function query(connectionId, sql, limit = 1000) {
+  const res = await fetch('https://votre-dblumi/api/v1/query', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${process.env.DBLUMI_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ connectionId, sql, limit }),
+  })
+  if (!res.ok) throw new Error(JSON.stringify(await res.json()))
+  const rows = []
+  for (const block of (await res.text()).split('\n\n')) {
+    const event = block.match(/^event: (.*)$/m)?.[1]
+    const data = block.match(/^data: (.*)$/m)?.[1]
+    if (event === 'rows') rows.push(...JSON.parse(data))
+    if (event === 'error') throw new Error(JSON.parse(data).message)
+  }
+  return rows
+}
+```
+
+</TabItem>
+<TabItem label="Python">
+
+```python
+import json, os, requests
+
+def query(connection_id, sql, limit=1000):
+    res = requests.post(
+        "https://votre-dblumi/api/v1/query",
+        headers={"Authorization": f"Bearer {os.environ['DBLUMI_TOKEN']}"},
+        json={"connectionId": connection_id, "sql": sql, "limit": limit},
+        stream=True,
+    )
+    if not res.ok:
+        raise RuntimeError(res.json())
+    rows, event = [], None
+    for line in res.iter_lines(decode_unicode=True):
+        if line.startswith("event: "):
+            event = line[7:]
+        elif line.startswith("data: "):
+            data = json.loads(line[6:])
+            if event == "rows":
+                rows.extend(data)
+            elif event == "error":
+                raise RuntimeError(data["message"])
+    return rows
+```
+
+</TabItem>
+</Tabs>
+
+Une instruction signalée par les garde-fous (`DELETE` sans `WHERE`, `DROP`…) n’est pas exécutée : l’API répond `422` avec `{ "type": "guardrail", "level", "message", "hint" }`. Renvoyez-la avec `"force": true` pour confirmer — si votre accès à la connexion le permet.
+
+:::note[Depuis un navigateur]
+En production, le serveur n’envoie pas d’en-têtes CORS : une page servie depuis une autre origine ne peut pas appeler l’API. Appelez-la depuis un serveur, un script ou une CI — ou depuis des pages servies par dblumi lui-même.
+:::
+
+## Les groupes d’endpoints
+
+Le Swagger UI de `/api/docs` fait référence : chaque endpoint documenté, ses paramètres, ses schémas et ses réponses. Les principaux groupes :
+
+| Groupe | Principaux endpoints |
+|---|---|
+| **Health** | `GET /api/health` |
+| **Auth** | `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`, `PATCH /api/v1/auth/language` ; les jetons d’intégration sous `/api/v1/me/tokens` |
+| **Connections** | `GET`/`POST /api/v1/connections`, `GET`/`PUT`/`DELETE /api/v1/connections/{id}`, `POST /api/v1/connections/{id}/test`, `POST /api/v1/connections/test-raw`, `GET /api/v1/connections/{id}/schema`, `POST /api/v1/connections/{id}/table-count` |
+| **Query** | `POST /api/v1/query` (SSE), `POST /api/v1/query/count` |
+| **Saved Queries** | `GET`/`POST /api/v1/saved-queries`, `GET`/`PUT`/`DELETE /api/v1/saved-queries/{id}`, leurs partages (`/shares`), versions (`/versions`) et messages (`/messages`), `PATCH /api/v1/saved-queries/reorder` |
+| **Copilot** | `POST /api/v1/copilot` : générer du SQL avec l’IA configurée |
+| **Sharing** | `GET /api/v1/sharing/groups`, `GET /api/v1/sharing/users` |
+| **Settings** | `GET /api/v1/settings/auth-providers`, `GET /api/v1/settings/copilot-info` |
+| **Admin** | utilisateurs (`/api/v1/admin/users`), groupes et leurs membres (`/api/v1/admin/groups/{id}/members`) |
+| **API Client** | jeux de données (`/api/v1/api-collections/{id}/datasets`), exécution côté serveur (`POST /api/v1/api-collections/{id}/run`) |
+
+Les listes reviennent entières, dans un objet (`{ "connections": [...] }`, `{ "savedQueries": [...] }`, `{ "tokens": [...] }`) : il n’y a pas de curseur de pagination. Seuls les résultats de requête se paginent, avec `limit` et `offset`.
+
+### Les droits
+
+L’API applique les mêmes règles que l’interface (voir [Droits](/dblumi/fr/features/permissions/)) :
+
+- vous ne voyez que les connexions, bases et tables auxquelles vos groupes vous donnent accès ; une connexion que vous ne pouvez pas utiliser répond `404`, comme si elle n’existait pas ;
+- ce qu’une instruction peut faire dépend de votre accès (**Lecture**, **Écriture**, **Complet**…), et une connexion en lecture seule le reste ;
+- les endpoints **Admin** demandent le droit correspondant (**Gérer les utilisateurs**…) ou l’appartenance au groupe **Administrateurs**, sinon `403`.
+
+## Lancer des collections d’API depuis une CI
+
+`POST /api/v1/api-collections/{id}/run` exécute une collection du [client d’API](/dblumi/fr/features/api-client/) sur le serveur, applique ses variables tirées des réponses et ses assertions, et renvoie un rapport JSON — ou, avec `?format=junit`, un rapport **JUnit XML** qu’une CI sait afficher. Son corps, facultatif, reprend les options du runner : `folderId`, `requestIds`, `environmentId`, `datasetId`, `iterations`, `delayMs`, `stopOnFailure`.
+
+```bash
+curl -fsS -X POST \
+  -H "Authorization: Bearer $DBLUMI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"environmentId": "<id de l’environnement>", "stopOnFailure": true}' \
+  "https://votre-dblumi/api/v1/api-collections/<id de la collection>/run?format=junit" \
+  -o junit.xml
+```
+
+L’appel répond `200` même quand des tests échouent : lisez `summary.failed` dans le JSON, ou les échecs du rapport JUnit. Un exemple GitHub Actions, les limites (les scripts JavaScript ne sont pas exécutés côté serveur) et les exécutions planifiées sont décrits dans [Client d’API › Tests automatisés](/dblumi/fr/features/api-client/#tests-automatisés).
+
+## Les erreurs
+
+Une erreur revient avec un statut HTTP et un corps JSON. La plupart suivent le format *problem* :
+
+```json
+{ "type": "https://dblumi.dev/errors/403", "title": "Droit insuffisant.", "status": 403 }
+```
+
+`title` est un message lisible (souvent en français), `status` reprend le statut HTTP : fiez-vous au statut, pas au texte. Deux autres formes existent :
+
+- **corps invalide** (`400`) : `{ "success": false, "error": { "name": "ZodError", "issues": [{ "path": ["sql"], "message": "…" }] } }`, une entrée par champ ;
+- **erreurs de requête** : `{ "type": "error", "message": "…" }` (connexion inconnue, instruction illisible), et la réponse `422` des garde-fous vue plus haut.
+
+| Statut | Sens |
+|---|---|
+| `400` | corps ou paramètres invalides |
+| `401` | jeton absent, invalide, expiré ou révoqué (`Invalid, expired or revoked integration token`) |
+| `403` | droit manquant ; jeton non autorisé sur cette surface (`Ce jeton d’intégration n’est pas autorisé sur cette surface.`) ; gestion des jetons avec un jeton |
+| `404` | introuvable — ou invisible pour vous |
+| `422` | instruction signalée par les garde-fous : confirmez avec `force: true` |
+| `500` | erreur interne (le détail est dans les journaux du serveur, jamais dans la réponse) |

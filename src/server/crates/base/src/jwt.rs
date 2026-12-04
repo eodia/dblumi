@@ -14,7 +14,6 @@ pub const LIFETIME_DAYS: i64 = 7;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     pub email: String,
-    pub role: String,
     pub sub: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
@@ -30,11 +29,10 @@ fn mac(secret: &str) -> Hmac<Sha256> {
     Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length")
 }
 
-pub fn sign(secret: &str, sub: &str, email: &str, role: &str, now: DateTime<Utc>) -> String {
+pub fn sign(secret: &str, sub: &str, email: &str, now: DateTime<Utc>) -> String {
     let iat = now.timestamp();
     let claims = Claims {
         email: email.into(),
-        role: role.into(),
         sub: sub.into(),
         jti: Some(uuid::Uuid::new_v4().to_string()),
         iat: Some(iat),
@@ -123,7 +121,7 @@ mod tests {
     #[test]
     fn accepts_a_token_signed_by_node() {
         let c = verify(SECRET, NODE_TOKEN, Utc::now()).unwrap();
-        assert_eq!((c.sub.as_str(), c.email.as_str(), c.role.as_str()), ("u1", "a@b.co", "admin"));
+        assert_eq!((c.sub.as_str(), c.email.as_str()), ("u1", "a@b.co"));
         assert_eq!(c.jti.as_deref(), Some("j1"));
         assert_eq!(c.iat, Some(1_700_000_000));
         assert!(verify("another secret, long enough to be accepted", NODE_TOKEN, Utc::now()).is_err());
@@ -132,7 +130,7 @@ mod tests {
     #[test]
     fn signs_the_jose_layout() {
         let now = Utc::now();
-        let token = sign(SECRET, "u1", "a@b.co", "viewer", now);
+        let token = sign(SECRET, "u1", "a@b.co", now);
         assert!(token.starts_with("eyJhbGciOiJIUzI1NiJ9."));
         let c = verify(SECRET, &token, now).unwrap();
         assert_eq!(c.exp.unwrap() - c.iat.unwrap(), 7 * 24 * 3600);

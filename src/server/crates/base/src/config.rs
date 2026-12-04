@@ -50,16 +50,30 @@ pub struct Config {
     pub keycloak_issuer: Option<String>,
     pub keycloak_client_id: Option<String>,
     pub keycloak_client_secret: Option<String>,
+    /// `OIDC_GROUPS_CLAIM`: claim listing the identity provider's groups, mapped by
+    /// name to dblumi groups at each sign-in (off when unset).
+    pub oidc_groups_claim: Option<String>,
     pub smtp_host: Option<String>,
     pub smtp_port: u16,
     pub smtp_user: Option<String>,
     pub smtp_pass: Option<String>,
     pub smtp_from: Option<String>,
+    /// `QUERY_HISTORY_LIMIT`: statements kept per user in the query history
+    /// (5000 by default, 0 turns recording off).
+    pub query_history_limit: u32,
     // ── Rust server only ──
     /// `NODE_ENV=production` turns the development CORS off, as in Node.
     pub production: bool,
     /// The built web app (`DBLUMI_PUBLIC_DIR`, `src/web/dist` by default).
     pub public_dir: String,
+    /// `BACKUP_DIR`: where scheduled backups are written (`backups` next to
+    /// `DATABASE_PATH` by default).
+    pub backup_dir: String,
+    /// `TASKS_WORKER` (default true): false keeps this process from running
+    /// the scheduled tasks (another replica does).
+    pub tasks_worker: bool,
+    /// The OpenSSH client of the SSH tunnels (`DBLUMI_SSH_BIN`, `ssh` by default).
+    pub ssh_bin: String,
 }
 
 impl Config {
@@ -120,6 +134,7 @@ impl Config {
         };
         let port = int("PORT", 3000);
         let smtp_port = int("SMTP_PORT", 587);
+        let query_history_limit = int("QUERY_HISTORY_LIMIT", 5000);
 
         let log_level = raw("LOG_LEVEL").unwrap_or_else(|| "info".into());
         if !["fatal", "error", "warn", "info", "debug", "trace"].contains(&log_level.as_str()) {
@@ -184,10 +199,17 @@ impl Config {
         }
         let port = u16::try_from(port).map_err(|_| vec!["PORT: out of range".to_string()])?;
         let smtp_port = u16::try_from(smtp_port).map_err(|_| vec!["SMTP_PORT: out of range".to_string()])?;
+        let query_history_limit = u32::try_from(query_history_limit)
+            .map_err(|_| vec!["QUERY_HISTORY_LIMIT: Number must be greater than or equal to 0".to_string()])?;
+        let database_path = raw("DATABASE_PATH").unwrap_or_else(|| "./data/dblumi.db".into());
+        let backup_dir = opt("BACKUP_DIR").map(|v| v.trim().to_string()).unwrap_or_else(|| default_backup_dir(&database_path));
+        let tasks_worker = raw("TASKS_WORKER")
+            .map(|v| !["false", "0", "no", "off"].contains(&v.trim().to_lowercase().as_str()))
+            .unwrap_or(true);
 
         Ok(Self {
             encryption_key,
-            database_path: raw("DATABASE_PATH").unwrap_or_else(|| "./data/dblumi.db".into()),
+            database_path,
             database_url,
             sqlite_allowed_dir: raw("SQLITE_ALLOWED_DIR"),
             jwt_secret,
@@ -210,13 +232,18 @@ impl Config {
             keycloak_issuer,
             keycloak_client_id: opt("KEYCLOAK_CLIENT_ID"),
             keycloak_client_secret: opt("KEYCLOAK_CLIENT_SECRET"),
+            oidc_groups_claim: opt("OIDC_GROUPS_CLAIM").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
             smtp_host: opt("SMTP_HOST"),
             smtp_port,
             smtp_user: opt("SMTP_USER"),
             smtp_pass: raw("SMTP_PASS"),
             smtp_from: opt("SMTP_FROM"),
+            query_history_limit,
             production: raw("NODE_ENV").as_deref() == Some("production"),
             public_dir: opt("DBLUMI_PUBLIC_DIR").unwrap_or_else(|| "src/web/dist".into()),
+            ssh_bin: opt("DBLUMI_SSH_BIN").map(|v| v.trim().to_string()).unwrap_or_else(|| "ssh".into()),
+            backup_dir,
+            tasks_worker,
         })
     }
 
@@ -235,6 +262,12 @@ impl Config {
         .collect();
         Self::from_map(&env).expect("test config")
     }
+}
+
+/// `<directory of DATABASE_PATH>/backups`.
+fn default_backup_dir(database_path: &str) -> String {
+    let parent = std::path::Path::new(database_path).parent().filter(|p| !p.as_os_str().is_empty());
+    parent.unwrap_or_else(|| std::path::Path::new(".")).join("backups").to_string_lossy().into_owned()
 }
 
 /// `z.coerce.number().int()`: a number without fractional part.
@@ -269,6 +302,17 @@ mod tests {
         assert_eq!(c.ai_hourly_quota, None);
         assert_eq!(c.ai_provider, None);
         assert!(c.ai_provider_ssl_verify);
+        assert_eq!(std::path::Path::new(&c.backup_dir), std::path::Path::new("./data/backups"));
+        assert!(c.tasks_worker);
+    }
+
+    #[test]
+    fn backup_dir_and_tasks_worker() {
+        let c = Config::from_map(&env(&[("DATABASE_PATH", "/srv/db/catalog.db"), ("TASKS_WORKER", "false")])).unwrap();
+        assert_eq!(std::path::Path::new(&c.backup_dir), std::path::Path::new("/srv/db/backups"));
+        assert!(!c.tasks_worker);
+        let c = Config::from_map(&env(&[("BACKUP_DIR", "/backups"), ("DATABASE_PATH", "catalog.db")])).unwrap();
+        assert_eq!(c.backup_dir, "/backups");
     }
 
     #[test]

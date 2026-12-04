@@ -6,9 +6,18 @@ title: Variables d'environnement
 
 | Variable | Obligatoire | Defaut | Description |
 |----------|-------------|--------|-------------|
-| `JWT_SECRET` | Oui | — | Cle secrete pour la signature des tokens JWT. Utilisez une longue chaine aleatoire. |
-| `PORT` | Non | `3000` | Port d'ecoute du serveur |
-| `DATA_DIR` | Non | `./data` | Repertoire pour la base SQLite et les identifiants chiffres |
+| `JWT_SECRET` | Oui | — | Signe les jetons de session : 32 caractères au moins (`openssl rand -base64 48`). Le changer déconnecte tout le monde |
+| `DBLUMI_ENCRYPTION_KEY` | Oui | — | Chiffre les mots de passe des connexions : 64 caractères hexadécimaux (`openssl rand -hex 32`). Conservez-la : sans elle, les mots de passe enregistrés sont perdus |
+| `BASE_URL` | Non | `http://localhost:3000` | L'adresse publique de dblumi, telle que la tapent les utilisateurs : liens des e-mails et adresse de retour Keycloak |
+| `PORT` | Non | `3000` | Port d'écoute du serveur |
+| `LOG_LEVEL` | Non | `info` | `fatal`, `error`, `warn`, `info`, `debug` ou `trace` |
+| `SQLITE_ALLOWED_DIR` | Non | — | Si définie, les connexions SQLite n'ouvrent que des fichiers de ce répertoire. La base de dblumi elle-même est toujours refusée |
+| `DBLUMI_SSH_BIN` | Non | `ssh` | Le client OpenSSH des [tunnels SSH](/dblumi/fr/guides/first-connection/#tunnel-ssh). Indiquez un chemin complet si `ssh` n'est pas dans le `PATH`. L'image Docker l'inclut |
+| `NODE_ENV` | Non | — | `production` (posée par l'image Docker) retire l'autorisation CORS du serveur de dev Vite |
+| `DBLUMI_PUBLIC_DIR` | Non | `src/web/dist` | Le client web compilé (`/app/public` dans l'image Docker) |
+| `QUERY_HISTORY_LIMIT` | Non | `5000` | Entrées d'historique des requêtes gardées par utilisateur (les plus anciennes partent d'abord). `0` coupe l'enregistrement |
+
+L'image Docker garde ses données dans le volume `/data` : `DATABASE_PATH=/data/dblumi.db`.
 
 ## Base du catalogue
 
@@ -29,14 +38,12 @@ dblumi garde ses propres données (utilisateurs, connexions, requêtes enregistr
 
 | Variable | Obligatoire | Description |
 |----------|-------------|-------------|
-| `GITHUB_CLIENT_ID` | Non | ID client de l'app OAuth GitHub |
-| `GITHUB_CLIENT_SECRET` | Non | Secret client de l'app OAuth GitHub |
-| `GOOGLE_CLIENT_ID` | Non | ID client OAuth Google |
-| `GOOGLE_CLIENT_SECRET` | Non | Secret client OAuth Google |
-| `KEYCLOAK_URL` | Non | URL de base Keycloak |
-| `KEYCLOAK_REALM` | Non | Realm Keycloak |
-| `KEYCLOAK_CLIENT_ID` | Non | ID client Keycloak |
-| `KEYCLOAK_CLIENT_SECRET` | Non | Secret client Keycloak |
+| `KEYCLOAK_ISSUER` | Non | L'adresse du realm : `https://keycloak.example.com/realms/<realm>` (avec `/auth` avant `/realms` jusqu'à Keycloak 16) |
+| `KEYCLOAK_CLIENT_ID` | Non | L'identifiant du client |
+| `KEYCLOAK_CLIENT_SECRET` | Non | Le secret du client |
+| `OIDC_GROUPS_CLAIM` | Non | Nom du claim qui porte les groupes de l’utilisateur (par exemple `groups`). Chaque connexion remplace ses groupes personnalisés par les groupes dblumi de mêmes noms. Sans la variable, les appartenances ne changent pas. Voir [Groupes du fournisseur d’identité](/dblumi/fr/self-hosting/auth-sso/#groupes-du-fournisseur-didentité) |
+
+La connexion Keycloak apparaît quand les trois sont définies. Voir [Auth & SSO](/dblumi/fr/self-hosting/auth-sso/#keycloak-oidc).
 
 ## Copilot IA
 
@@ -52,6 +59,13 @@ dblumi garde ses propres données (utilisateurs, connexions, requêtes enregistr
 | `OPENAI_API_KEY` | Non | — | Repli de `AI_API_KEY` ; seule, choisit `openai` |
 
 `OLLAMA_*`, `AZURE_OPENAI_*`, `MISTRAL_API_KEY` et les variables `*_MODEL` ne sont plus lues depuis la v0.2.4 — voir [Copilot IA › Migrer depuis la v0.2.3](/dblumi/fr/features/ai-copilot/#migrer-depuis-la-v023).
+
+## Tâches planifiées
+
+| Variable | Défaut | Rôle |
+|----------|--------|------|
+| `BACKUP_DIR` | `backups` à côté de `DATABASE_PATH` (`/data/backups` dans l'image Docker) | le dossier des [sauvegardes planifiées](/dblumi/fr/features/scheduled-tasks/). Gardez-le sur un volume |
+| `TASKS_WORKER` | `true` | `false` empêche ce processus d'exécuter les tâches planifiées (l'API les gère toujours). Avec plusieurs réplicas, chaque tâche due ne s'exécute qu'une fois |
 
 ## SMTP (reinitialisation de mot de passe)
 

@@ -22,7 +22,7 @@ services:
     environment:
       - JWT_SECRET=your-secret-here
     volumes:
-      - dblumi-data:/app/data
+      - dblumi-data:/data
 
 volumes:
   dblumi-data:
@@ -35,6 +35,8 @@ docker compose up -d
 ```
 
 dblumi will be available at `http://localhost:3000`.
+
+[Scheduled backups](/dblumi/features/scheduled-tasks/) are written to `backups/` in the same volume by default (`BACKUP_DIR`); mount another volume there to keep them apart.
 
 ## PostgreSQL catalog (optional)
 
@@ -55,7 +57,7 @@ The tables are created at startup. An existing SQLite catalog is copied over onc
 
 ## First launch
 
-On first launch, you will be prompted to create an admin account. This account has full access to manage users, groups, and connections.
+On first launch, you will be prompted to create an admin account. This account joins the **Administrators** group: it has every right, to manage users, groups, permissions and connections.
 
 ## Next step
 

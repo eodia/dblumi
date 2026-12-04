@@ -1,0 +1,213 @@
+---
+title: Serveur MCP
+description: Connecter Claude, GitHub Copilot, Cursor ou tout client MCP à dblumi avec un jeton d’intégration — configuration, les sept outils en lecture seule, droits, sécurité et dépannage.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+dblumi embarque un **serveur MCP** (Model Context Protocol). Un assistant IA — Claude Desktop, Claude Code, GitHub Copilot dans VS Code, Cursor… — peut lister vos connexions, parcourir leurs tables et vos requêtes sauvegardées, et lancer des requêtes **en lecture seule**, en votre nom et avec **vos droits**.
+
+Le serveur fait partie du serveur dblumi, sur le chemin `/mcp` : rien d’autre à installer, à lancer ni à configurer côté serveur. Il sert plusieurs personnes à la fois, chacune avec son jeton.
+
+## Créer un jeton
+
+Ouvrez **menu utilisateur › API et MCP** et créez un jeton d’intégration avec la surface **MCP** cochée (voir [les jetons d’intégration](/dblumi/fr/features/rest-api/#les-jetons-dintégration)). Il commence par `dbl_` et n’est **affiché qu’une fois** : copiez-le tout de suite. Un jeton limité à l’API REST est refusé par le serveur MCP, et inversement.
+
+Après la création, dblumi propose des configurations prêtes à coller pour les clients ci-dessous, avec l’adresse de votre serveur et le jeton déjà renseignés.
+
+## Configurer un client
+
+Le serveur parle **Streamable HTTP** (JSON-RPC 2.0, réponses JSON simples, sans session) sur `POST https://votre-dblumi/mcp`. Chaque requête porte l’en-tête `Authorization: Bearer dbl_…`.
+
+<Tabs syncKey="mcp-client">
+<TabItem label="Claude Code">
+
+```bash
+claude mcp add --transport http dblumi https://votre-dblumi/mcp \
+  --header "Authorization: Bearer dbl_…"
+```
+
+Ajoutez `--scope user` pour l’avoir dans tous vos projets, ou `--scope project` pour le partager par `.mcp.json` (gardez alors le jeton hors du fichier, voir [Sécurité](#sécurité)). Vérifiez avec `claude mcp list`.
+
+</TabItem>
+<TabItem label="Claude Desktop">
+
+Dans **Réglages › Développeur › Modifier la configuration** (`claude_desktop_config.json`), via la passerelle `mcp-remote` (Node.js requis) :
+
+```json
+{
+  "mcpServers": {
+    "dblumi": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "https://votre-dblumi/mcp", "--header", "Authorization:${DBLUMI_AUTH}"],
+      "env": { "DBLUMI_AUTH": "Bearer dbl_…" }
+    }
+  }
+}
+```
+
+Le jeton est dans `env` plutôt que dans `args`, car certains systèmes coupent les arguments aux espaces. Redémarrez ensuite Claude Desktop.
+
+</TabItem>
+<TabItem label="VS Code / GitHub Copilot">
+
+Dans `.vscode/mcp.json` (ou **MCP: Add Server…** dans la palette de commandes), puis utilisez Copilot Chat en mode **agent** :
+
+```json
+{
+  "servers": {
+    "dblumi": {
+      "type": "http",
+      "url": "https://votre-dblumi/mcp",
+      "headers": { "Authorization": "Bearer dbl_…" }
+    }
+  }
+}
+```
+
+Pour garder le jeton hors d’un fichier versionné, laissez VS Code le demander :
+
+```json
+{
+  "inputs": [
+    { "type": "promptString", "id": "dblumi-token", "description": "Jeton d’intégration dblumi", "password": true }
+  ],
+  "servers": {
+    "dblumi": {
+      "type": "http",
+      "url": "https://votre-dblumi/mcp",
+      "headers": { "Authorization": "Bearer ${input:dblumi-token}" }
+    }
+  }
+}
+```
+
+</TabItem>
+<TabItem label="Cursor">
+
+Dans `~/.cursor/mcp.json` (tous les projets) ou `.cursor/mcp.json` (un projet) :
+
+```json
+{
+  "mcpServers": {
+    "dblumi": {
+      "type": "http",
+      "url": "https://votre-dblumi/mcp",
+      "headers": { "Authorization": "Bearer dbl_…" }
+    }
+  }
+}
+```
+
+Le même bloc convient aux autres clients qui acceptent une configuration HTTP (Windsurf…).
+
+</TabItem>
+</Tabs>
+
+Demandez ensuite en langage courant, par exemple :
+
+```text
+Quelles tables de la connexion « Ventes » contiennent les commandes clients ? Montre-moi les 10 plus grosses commandes du mois dernier.
+```
+
+L’assistant commence par `list_connections`, puis `list_tables` / `describe_table`, et écrit sa requête pour `run_query`.
+
+## Les outils
+
+Tous les outils sont annotés **en lecture seule** (`readOnlyHint`). Les résultats reviennent en texte : du JSON pour les listes et les descriptions, un tableau Markdown pour les résultats de requête.
+
+| Outil | Paramètres | Renvoie |
+|---|---|---|
+| `list_connections` | — | les connexions que vous pouvez utiliser : `id`, `name`, `driver`, `database`, `environment`, `readOnly` |
+| `list_databases` | `connectionId` | les bases du serveur de la connexion (vide pour SQLite) |
+| `list_tables` | `connectionId`, `database`? | les tables et vues d’une base : `name`, `type`, `schema`, `comment` |
+| `describe_table` | `connectionId`, `table`, `database`?, `schema`? | les colonnes (type, nullable, clé primaire), index et clés étrangères d’une table ou d’une vue |
+| `run_query` | `connectionId`, `sql`, `database`?, `limit`? | exécute une instruction en lecture seule ; les lignes en tableau Markdown |
+| `list_saved_queries` | `connectionId`? | vos requêtes sauvegardées, personnelles et partagées : `id`, `name`, `description`, `connectionId`, `database`, `folder`, `sql` |
+| `run_saved_query` | `id`, `limit`? | exécute une requête sauvegardée sur sa connexion, avec la même règle de lecture seule |
+
+`?` signale un paramètre facultatif. `database` vise une autre base du même serveur (par défaut, celle de la connexion). `table` accepte `schema.table` ; sa recherche ignore la casse faute de correspondance exacte. `limit` est le nombre de lignes renvoyées : 100 par défaut, 1 000 au plus ; quand le résultat l’atteint, la réponse le signale. Les cellules de plus de 200 caractères sont coupées (`…`). Les connexions HTTP (collections d’API) ne sont pas proposées.
+
+L’appel d’un outil, tel que le client l’envoie :
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "tools/call",
+  "params": {
+    "name": "run_query",
+    "arguments": {
+      "connectionId": "6f1c…",
+      "sql": "SELECT statut, count(*) AS commandes FROM commandes GROUP BY statut",
+      "limit": 20
+    }
+  }
+}
+```
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "result": {
+    "content": [{ "type": "text", "text": "| statut | commandes |\n| --- | --- |\n| payée | 1204 |\n| remboursée | 37 |\n\n2 row(s)." }],
+    "isError": false
+  }
+}
+```
+
+## Tester le serveur à la main
+
+Le serveur répond aux méthodes JSON-RPC `initialize`, `ping`, `tools/list` et `tools/call` (et à `resources/list` et `prompts/list`, vides). Il gère les versions du protocole `2025-11-25`, `2025-06-18`, `2025-03-26` et `2024-11-05`. Pour vérifier un jeton sans client :
+
+```bash
+curl https://votre-dblumi/mcp \
+  -H "Authorization: Bearer $DBLUMI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}'
+
+curl https://votre-dblumi/mcp \
+  -H "Authorization: Bearer $DBLUMI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_connections", "arguments": {}}}'
+```
+
+L’[inspecteur MCP](https://github.com/modelcontextprotocol/inspector) (`npx @modelcontextprotocol/inspector`) fonctionne aussi : transport **Streamable HTTP**, URL `https://votre-dblumi/mcp`, en-tête `Authorization: Bearer dbl_…`.
+
+## Droits et garde-fous
+
+- **Vos droits, rien de plus** : connexions, bases et tables sont filtrées exactement comme dans l’interface (voir [Droits](/dblumi/fr/features/permissions/)) ; le masquage des colonnes et le filtrage des lignes s’appliquent. Une connexion en lecture seule le reste.
+- **Lecture seule** : `run_query` et `run_saved_query` n’exécutent que les instructions que les [garde-fous](/dblumi/fr/features/sql-editor/#garde-fous-de-securite) jugent sans risque (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`…). Les écritures (`INSERT`, `UPDATE`, `DELETE`), le DDL, les instructions non reconnues et tout ce qui demanderait une confirmation dans l’éditeur sont refusés — lancez-les depuis dblumi. Le MCP n’offre aucun moyen de les forcer.
+- **Tracé** : les requêtes passées par MCP apparaissent dans votre historique, avec la source `mcp`.
+- **Révocable** : révoquer le jeton, ou son expiration, coupe l’assistant dès son appel suivant.
+
+Le serveur MCP n’accepte que des jetons d’intégration : un cookie de session ou un JWT de session est refusé.
+
+## Sécurité
+
+:::caution[L’assistant lit ce que vous pouvez lire]
+Les résultats des requêtes partent chez le fournisseur d’IA derrière votre client. Avant de brancher un assistant sur des données de production, vérifiez que c’est permis pour les données concernées — ou donnez à l’assistant un compte dédié, qui n’accède qu’à des connexions sans données sensibles.
+:::
+
+- **Un jeton par client et par machine**, nommé d’après lui (« Claude Code — portable ») : la liste montre la dernière utilisation de chacun, et en révoquer un ne coupe pas les autres.
+- **Choisissez une expiration** (30 ou 90 jours) et la **seule surface MCP** : un jeton MCP qui fuit ne peut pas appeler l’API REST.
+- **Ne versionnez jamais un jeton** : utilisez `env` (Claude Desktop), `inputs` (VS Code) ou une configuration au niveau de l’utilisateur plutôt qu’un fichier du projet.
+- **Toujours du HTTPS** devant dblumi : le jeton voyage dans un en-tête à chaque appel.
+- **Révoquez aussitôt** un jeton qui a pu fuiter, depuis **menu utilisateur › API et MCP**.
+
+## Dépannage
+
+| Symptôme | Cause et solution |
+|---|---|
+| `401` — `An integration token is required: Authorization: Bearer dbl_…` | pas d’en-tête `Authorization`, ou une valeur qui n’est pas un jeton `dbl_…` (un JWT de session, une coquille, un `Bearer ` oublié). Vérifiez l’en-tête dans la configuration du client |
+| `401` — `Invalid, expired or revoked integration token` | le jeton a été révoqué ou a expiré, ou son utilisateur a été supprimé : créez-en un autre |
+| `403` — `Ce jeton d’intégration n’est pas autorisé sur cette surface.` | le jeton a été créé pour la seule API REST : créez-en un avec la surface **MCP** |
+| `405 Method Not Allowed` | le client envoie un `GET` (flux SSE) : le serveur n’accepte que `POST`. Choisissez le transport **Streamable HTTP** / `http`, pas `sse` |
+| Un outil répond `Connection not found or not allowed: …` | identifiant inconnu, ou connexion que vous ne pouvez pas utiliser : relancez `list_connections` |
+| `Refused: the MCP server only runs read-only statements…` | l’instruction écrit ou demande une confirmation : lancez-la depuis l’éditeur de dblumi |
+| `Missing argument: …`, `limit must be an integer between 1 and 1000` | un paramètre obligatoire manque ou est invalide ; l’assistant corrige en général de lui-même |
+| `Table not found: …`, `Saved query not found: …` | vérifiez le nom avec `list_tables` ou `list_saved_queries` |
+| Aucun outil dans le client | redémarrez le client après avoir modifié sa configuration, et testez le jeton avec `curl` (plus haut) |
+
+Les erreurs d’outil reviennent comme un résultat normal avec `isError: true`, pour que l’assistant puisse les lire et réessayer ; les erreurs de protocole (méthode ou outil inconnu, JSON invalide) reviennent en erreurs JSON-RPC.

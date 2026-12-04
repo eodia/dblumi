@@ -1,0 +1,28 @@
+[package]
+name = "dblumi-tasks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "dblumi_tasks"
+
+[dependencies]
+dblumi_base = { workspace = true }
+dblumi_engine = { workspace = true }
+dblumi_api = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = "0.10"
+flate2 = "1"
+uuid = { workspace = true }
+log = { workspace = true }
+futures-util = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true }
+http-body-util = { workspace = true }
+sqlite = { workspace = true }

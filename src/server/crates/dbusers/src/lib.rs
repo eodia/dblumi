@@ -80,6 +80,7 @@ fn unsupported_detail(driver: DbDriver) -> Option<&'static str> {
         DbDriver::Mssql => "Les logins et utilisateurs SQL Server se gèrent en T-SQL dans l'éditeur (CREATE LOGIN, CREATE USER, ALTER ROLE … ADD MEMBER).",
         DbDriver::Snowflake => "Les utilisateurs et rôles Snowflake se gèrent en SQL dans l'éditeur (CREATE USER, GRANT ROLE).",
         DbDriver::Redis => "Les utilisateurs Redis (ACL) se gèrent avec ACL SETUSER / ACL LIST dans l'éditeur.",
+        DbDriver::Http => "Une collection d'API n'est pas une base de données : elle n'a pas d'utilisateurs.",
         DbDriver::Postgresql | DbDriver::Mysql | DbDriver::Oracle => return None,
     })
 }

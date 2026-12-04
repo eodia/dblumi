@@ -1,10 +1,11 @@
 import { api } from './client'
+import type { GroupKind } from './permissions'
 
 export type AdminUser = {
   id: string
   email: string
   name: string
-  role: 'admin' | 'editor' | 'viewer'
+  isAdmin: boolean
   avatarUrl: string | null
   language: string | null
   createdAt: string
@@ -16,23 +17,33 @@ export type Group = {
   name: string
   description: string | null
   color: string | null
+  kind: GroupKind
   memberCount: number
   createdAt: string
   updatedAt: string
 }
 
+export const ADMIN_GROUP_ID = 'grp-admin'
+export const ALL_GROUP_ID = 'grp-all'
+
 export type GroupMember = {
   id: string
   email: string
   name: string
-  role: string
+  avatarUrl: string | null
 }
+
+export type UserAttribute = { key: string; value: string; source: string }
 
 export const adminApi = {
   // Users
   listUsers: () => api.get<{ users: AdminUser[] }>('/admin/users'),
-  updateUser: (id: string, data: { name?: string; role?: string; email?: string }) =>
+  updateUser: (id: string, data: { name?: string; email?: string }) =>
     api.patch<{ user: AdminUser }>(`/admin/users/${id}`, data),
+  getUserAttributes: (id: string) =>
+    api.get<{ attributes: UserAttribute[] }>(`/admin/users/${id}/attributes`),
+  setUserAttributes: (id: string, attributes: Record<string, string>) =>
+    api.put<{ success: true }>(`/admin/users/${id}/attributes`, { attributes }),
   deleteUser: (id: string) => api.del<void>(`/admin/users/${id}`),
 
   // Groups
@@ -50,7 +61,7 @@ export const adminApi = {
 
   // User groups
   getUserGroups: (userId: string) =>
-    api.get<{ groups: Array<{ id: string; name: string; color: string | null }> }>(`/admin/users/${userId}/groups`),
+    api.get<{ groups: Array<{ id: string; name: string; color: string | null; kind: GroupKind }> }>(`/admin/users/${userId}/groups`),
   setUserGroups: (userId: string, groupIds: string[]) =>
     api.put<{ groupIds: string[] }>(`/admin/users/${userId}/groups`, { groupIds }),
 }

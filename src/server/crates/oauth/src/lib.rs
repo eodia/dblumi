@@ -18,6 +18,7 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
+use base64::Engine;
 use dblumi_base::{db::Statement, error::ApiResult, jwt, params, time, ApiError, AppState};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -222,21 +223,19 @@ fn is_js_whitespace(c: char) -> bool {
 struct User {
     id: String,
     email: String,
-    role: String,
     oauth_provider: Option<String>,
     oauth_provider_id: Option<String>,
 }
 
 impl User {
-    const COLUMNS: &'static str = "id, email, role, oauth_provider, oauth_provider_id";
+    const COLUMNS: &'static str = "id, email, oauth_provider, oauth_provider_id";
 
     fn from_row(s: &Statement) -> dblumi_base::db::SqlResult<Self> {
         Ok(Self {
             id: s.read(0)?,
             email: s.read(1)?,
-            role: s.read(2)?,
-            oauth_provider: s.read(3)?,
-            oauth_provider_id: s.read(4)?,
+            oauth_provider: s.read(2)?,
+            oauth_provider_id: s.read(3)?,
         })
     }
 }
@@ -364,7 +363,7 @@ async fn callback(State(state): State<AppState>, RawQuery(query): RawQuery, head
             Some(user)
         }
         None => {
-            // New user — default role viewer (first user = admin handled by register only)
+            // New user: only the implicit "all" group (first user = admin handled by register only)
             let id = uuid::Uuid::new_v4().to_string();
             let now = time::now_iso();
             let (new_id, sub) = (id.clone(), sub.clone());
@@ -372,8 +371,8 @@ async fn callback(State(state): State<AppState>, RawQuery(query): RawQuery, head
                 .db
                 .call(move |c| {
                     c.execute(
-                        "INSERT INTO users (id, email, name, role, oauth_provider, oauth_provider_id, language, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, 'viewer', 'keycloak', ?4, 'fr', ?5, ?5)",
+                        "INSERT INTO users (id, email, name, oauth_provider, oauth_provider_id, language, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'keycloak', ?4, 'fr', ?5, ?5)",
                         params![new_id, email, name, sub, now],
                     )
                 })
@@ -386,14 +385,69 @@ async fn callback(State(state): State<AppState>, RawQuery(query): RawQuery, head
         return error_redirect(&state, "keycloak_upsert");
     };
 
+    if let Some(claim) = state.config.oidc_groups_claim.clone() {
+        let from_token = id_token_claims(&tokens);
+        let names = group_names(profile.get(&claim).or_else(|| from_token.as_ref().and_then(|c| c.get(&claim))));
+        sync_groups(&state, &user.id, names).await?;
+    }
+
     let now = Utc::now();
-    let token = jwt::sign(&state.config.jwt_secret, &user.id, &user.email, &user.role, now);
+    let token = jwt::sign(&state.config.jwt_secret, &user.id, &user.email, now);
     let cookies = [
         jwt::token_cookie(&token, jwt::expires_at(now)),
         // Clear state cookie
         format!("kc_state=; HttpOnly; SameSite=Lax; Path={STATE_COOKIE_PATH}; Max-Age=0"),
     ];
     redirect(&format!("{}/", state.config.base_url), &cookies)
+}
+
+/// The payload of the ID token, received straight from the token endpoint.
+fn id_token_claims(tokens: &Value) -> Option<Value> {
+    let payload = tokens.get("id_token")?.as_str()?.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Group names of a claim: an array (or a single string), Keycloak's leading `/` removed.
+fn group_names(claim: Option<&Value>) -> Vec<String> {
+    let values: Vec<&Value> = match claim {
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(v @ Value::String(_)) => vec![v],
+        _ => vec![],
+    };
+    values
+        .into_iter()
+        .filter(|v| !v.is_null())
+        .map(js_string)
+        .map(|g| g.strip_prefix('/').map(str::to_string).unwrap_or(g))
+        .filter(|g| !g.is_empty())
+        .collect()
+}
+
+/// Mirrors the provider's groups: custom memberships are replaced by the groups
+/// named in the claim; the admin group is granted by name but never withdrawn.
+async fn sync_groups(state: &AppState, user_id: &str, names: Vec<String>) -> ApiResult<()> {
+    let uid = user_id.to_string();
+    state
+        .db
+        .call(move |c| {
+            c.transaction(|tx| {
+                tx.execute(
+                    "DELETE FROM user_groups WHERE user_id = ? AND group_id IN (SELECT id FROM groups WHERE kind = 'custom')",
+                    params![uid.as_str()],
+                )?;
+                for name in &names {
+                    tx.execute(
+                        "INSERT INTO user_groups (user_id, group_id) SELECT ?, id FROM groups \
+                         WHERE name = ? AND kind IN ('custom', 'admin') ON CONFLICT DO NOTHING",
+                        params![uid.as_str(), name.as_str()],
+                    )?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -338,6 +338,7 @@ pub(crate) async fn schema(conn: &Handle) -> DriverResult<DbSchema> {
         columns: columns.clone(),
         indexes: vec![],
         foreign_keys: vec![],
+        schema: None,
     };
     let sampled = if complete { "" } else { " (échantillon)" };
     let mut tables = vec![table("*".into(), format!("{} clés", dbsize.js_string()))];

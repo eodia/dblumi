@@ -10,9 +10,9 @@ Sauvegardez, organisez et partagez vos requetes SQL avec votre equipe.
 
 Dans l'editeur SQL, cliquez sur **Sauvegarder** (ou `Ctrl+S`). Donnez un nom a votre requete et assignez-la optionnellement a un dossier.
 
-## Dossiers
+## Dans l’explorateur
 
-Organisez vos requetes dans des dossiers imbriques. Glissez-deposez pour reorganiser au sein d'un dossier.
+Les requêtes enregistrées apparaissent dans l’explorateur, sous la base sur laquelle elles s’exécutent. Leur menu contextuel les ouvre, les renomme, les duplique, les partage ou les supprime, et montre leur timeline.
 
 ## Epinglage
 

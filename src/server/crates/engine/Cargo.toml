@@ -19,13 +19,14 @@ dblumi_drv_trino = { workspace = true }
 dblumi_drv_snowflake = { workspace = true }
 dblumi_drv_mongodb = { workspace = true }
 dblumi_drv_redis = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
 axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
 log = { workspace = true }
 regex = { workspace = true }
+sqlparser = { workspace = true }
 url = { workspace = true }
 futures-util = { workspace = true }
 bytes = { workspace = true }

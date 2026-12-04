@@ -14,6 +14,7 @@
 
 mod exec;
 mod path;
+mod structure;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -151,6 +152,16 @@ impl DriverPool for SqlitePool {
         self.with(schema).await
     }
 
+    async fn table_structure(
+        &self,
+        _schema: Option<&str>,
+        table: &str,
+        _target: Option<&str>,
+    ) -> DriverResult<dblumi_driver::structure::TableStructure> {
+        let table = table.to_string();
+        self.with(move |c| structure::table_structure(c, &table)).await
+    }
+
     async fn stats(&self, _target: Option<&str>) -> DriverResult<Value> {
         let r = self.raw("SELECT sqlite_version() AS v", vec![]).await?;
         let v = match r.rows.first().and_then(|row| row.first()) {
@@ -283,6 +294,7 @@ fn schema(c: &sqlite::Connection) -> DriverResult<DbSchema> {
             columns,
             indexes,
             foreign_keys: foreign_keys.into_iter().map(|(_, fk)| fk).collect(),
+            schema: None,
         });
     }
     Ok(DbSchema { tables, functions: vec![] })

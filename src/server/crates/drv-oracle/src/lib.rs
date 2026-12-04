@@ -19,6 +19,7 @@
 pub mod convert;
 #[cfg(feature = "oracle")]
 mod oracle;
+mod structure;
 
 use std::sync::Arc;
 
