@@ -67,7 +67,7 @@ impl QueryOutput {
         }
     }
 
-    fn first(&self, column: usize) -> Value {
+    pub(crate) fn first(&self, column: usize) -> Value {
         let Some(name) = self.names.get(column) else { return Value::Null };
         self.rows.first().and_then(|r| r.get(name)).cloned().unwrap_or(Value::Null)
     }
